@@ -30,8 +30,16 @@ describe('Soroban Error Decoder & Toast Diagnostic (Issue #143)', () => {
   });
 
   describe('decodeSorobanError across all TrustPay contract codes', () => {
-    it('maps Code #1 to Unauthorized error explanation', () => {
+    it('maps Code #1 to AlreadyInitialized explanation', () => {
       const decoded = decodeSorobanError('HostError: Error(Contract, #1)');
+      expect(decoded.code).toBe(ContractErrorCode.AlreadyInitialized);
+      expect(decoded.name).toBe('AlreadyInitialized');
+      expect(decoded.title).toBe('Contract Already Initialized');
+      expect(decoded.category).toBe('state');
+    });
+
+    it('maps Code #13 to Unauthorized error explanation', () => {
+      const decoded = decodeSorobanError('HostError: Error(Contract, #13)');
       expect(decoded.code).toBe(ContractErrorCode.Unauthorized);
       expect(decoded.name).toBe('Unauthorized');
       expect(decoded.title).toBe('Authorization Failed');
@@ -39,15 +47,22 @@ describe('Soroban Error Decoder & Toast Diagnostic (Issue #143)', () => {
       expect(decoded.suggestedFix).toContain('Freighter wallet');
     });
 
-    it('maps Code #2 to MilestoneNotPending explanation', () => {
+    it('maps Code #2 to ProjectNotFound explanation', () => {
       const decoded = decodeSorobanError('HostError: Error(Contract, #2)');
+      expect(decoded.code).toBe(ContractErrorCode.ProjectNotFound);
+      expect(decoded.title).toBe('Project Not Found');
+      expect(decoded.category).toBe('state');
+    });
+
+    it('maps Code #6 to MilestoneNotPending explanation', () => {
+      const decoded = decodeSorobanError('HostError: Error(Contract, #6)');
       expect(decoded.code).toBe(ContractErrorCode.MilestoneNotPending);
       expect(decoded.title).toBe('Milestone Not Pending');
       expect(decoded.category).toBe('milestone');
     });
 
-    it('maps Code #3 to user-friendly "Milestone is already approved" explanation', () => {
-      const decoded = decodeSorobanError('HostError: Error(Contract, #3)');
+    it('maps Code #7 to user-friendly "Milestone is already approved" explanation', () => {
+      const decoded = decodeSorobanError('HostError: Error(Contract, #7)');
       expect(decoded.code).toBe(ContractErrorCode.MilestoneNotSubmitted);
       expect(decoded.title).toBe('Milestone Not Submitted');
       expect(decoded.message).toContain('Milestone is already approved or has not been submitted');
@@ -55,15 +70,15 @@ describe('Soroban Error Decoder & Toast Diagnostic (Issue #143)', () => {
       expect(decoded.suggestedFix).toContain('freelancer must submit');
     });
 
-    it('maps Code #4 to InvalidState / Project Inactive explanation', () => {
-      const decoded = decodeSorobanError('HostError: Error(Contract, #4)');
+    it('maps Code #3 to ProjectNotActive explanation', () => {
+      const decoded = decodeSorobanError('HostError: Error(Contract, #3)');
       expect(decoded.code).toBe(ContractErrorCode.ProjectNotActive);
       expect(decoded.title).toBe('Project Inactive');
       expect(decoded.category).toBe('state');
     });
 
-    it('maps Code #8 to InsufficientBalance explanation', () => {
-      const decoded = decodeSorobanError('HostError: Error(Contract, #8)');
+    it('maps Code #12 to InsufficientBalance explanation', () => {
+      const decoded = decodeSorobanError('HostError: Error(Contract, #12)');
       expect(decoded.code).toBe(ContractErrorCode.InsufficientBalance);
       expect(decoded.title).toBe('Insufficient Token Balance');
       expect(decoded.category).toBe('balance');
@@ -110,22 +125,22 @@ describe('Soroban Error Decoder & Toast Diagnostic (Issue #143)', () => {
 
   describe('formatDiagnosticsJson', () => {
     it('formats error diagnostics for bug reports', () => {
-      const decoded = decodeSorobanError('HostError: Error(Contract, #3)');
+      const decoded = decodeSorobanError('HostError: Error(Contract, #7)');
       const formatted = formatDiagnosticsJson(decoded);
       const parsed = JSON.parse(formatted);
 
       expect(parsed.app).toBe('TrustPay Escrow');
       expect(parsed.type).toBe('SOROBAN_TRANSACTION_DIAGNOSTICS');
-      expect(parsed.errorCode).toBe(3);
+      expect(parsed.errorCode).toBe(7);
       expect(parsed.friendlyExplanation).toContain('Milestone is already approved');
       expect(parsed.suggestedRemediation).toBeTruthy();
-      expect(parsed.rawError).toBe('HostError: Error(Contract, #3)');
+      expect(parsed.rawError).toBe('HostError: Error(Contract, #7)');
     });
   });
 
   describe('SorobanErrorToast Component', () => {
     it('renders translated friendly title, message, and suggested fix', () => {
-      const decoded = decodeSorobanError('HostError: Error(Contract, #3)');
+      const decoded = decodeSorobanError('HostError: Error(Contract, #7)');
 
       render(<SorobanErrorToast decoded={decoded} toastId="test-toast-1" />);
 
@@ -136,11 +151,11 @@ describe('Soroban Error Decoder & Toast Diagnostic (Issue #143)', () => {
       // Suggested fix
       expect(screen.getByText(/Suggested Fix:/i)).toBeDefined();
       // Error code badge
-      expect(screen.getByText('Code #3')).toBeDefined();
+      expect(screen.getByText('Code #7')).toBeDefined();
     });
 
     it('toggles View Details drawer to reveal raw trace', async () => {
-      const rawTrace = 'HostError: Error(Contract, #3) at invokeHostFunction';
+      const rawTrace = 'HostError: Error(Contract, #7) at invokeHostFunction';
       const decoded = decodeSorobanError(rawTrace);
 
       render(<SorobanErrorToast decoded={decoded} toastId="test-toast-2" />);
@@ -162,7 +177,7 @@ describe('Soroban Error Decoder & Toast Diagnostic (Issue #143)', () => {
     });
 
     it('renders 1-click Copy Error Diagnostics button and handles click', async () => {
-      const decoded = decodeSorobanError('HostError: Error(Contract, #1)');
+      const decoded = decodeSorobanError('HostError: Error(Contract, #13)');
       const writeTextMock = vi.fn().mockResolvedValue(undefined);
 
       Object.assign(navigator, {
@@ -182,7 +197,7 @@ describe('Soroban Error Decoder & Toast Diagnostic (Issue #143)', () => {
 
       expect(writeTextMock).toHaveBeenCalledTimes(1);
       const copiedContent = JSON.parse(writeTextMock.mock.calls[0][0]);
-      expect(copiedContent.errorCode).toBe(1);
+      expect(copiedContent.errorCode).toBe(13);
       expect(copiedContent.errorName).toBe('Unauthorized');
     });
   });
