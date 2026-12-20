@@ -14,6 +14,61 @@ export function getAuthHeaders(extraHeaders: Record<string, string> = {}): Recor
 }
 
 /**
+ * Creates an authenticated EventSource connection using a one-time opaque SSE ticket.
+ * Requests a fresh 30-second single-use ticket from POST /api/auth/sse-ticket,
+ * then opens the EventSource. Falls back gracefully to { withCredentials: true }
+ * cookie auth if the ticket endpoint is unavailable (older backends).
+ *
+ * Returns an { eventSource, cleanup } pair. Call cleanup() on unmount to cancel
+ * pending requests and close the stream.
+ */
+export async function createAuthenticatedEventSource(path: string): Promise<{
+  eventSource: EventSource;
+  cleanup: () => void;
+}> {
+  const abortController = new AbortController();
+  const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
+
+  let streamUrl = path;
+
+  // Attempt to fetch a one-time SSE ticket
+  try {
+    const ticketRes = await fetch(`${apiUrl}/api/auth/sse-ticket`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      credentials: 'include',
+      signal: abortController.signal,
+    });
+
+    if (ticketRes.ok) {
+      const ticketData = await ticketRes.json();
+      const ticket = ticketData.ticket;
+      if (ticket) {
+        streamUrl = `${path}?ticket=${encodeURIComponent(ticket)}`;
+      }
+    }
+  } catch (err) {
+    // If ticket fetch fails (endpoint unavailable, network error, or aborted),
+    // fall back gracefully to cookie auth
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw err;
+    }
+    // Silently fall through to cookie-based auth
+  }
+
+  const eventSource = new EventSource(streamUrl, { withCredentials: true });
+
+  const cleanup = () => {
+    abortController.abort();
+    if (eventSource) {
+      eventSource.close();
+    }
+  };
+
+  return { eventSource, cleanup };
+}
+
+/**
  * Custom fetch wrapper that automatically includes httpOnly credentials/cookies
  * and Authorization: Bearer <token> headers for all backend API calls.
  */
@@ -55,10 +110,14 @@ function readString(value: unknown, fallback = ''): string {
   return typeof value === 'string' ? value : fallback;
 }
 
-export async function fetchProjectAuditEvents(projectId: string): Promise<ProjectAuditEventRecord[]> {
+export async function fetchProjectAuditEvents(
+  projectId: string
+): Promise<ProjectAuditEventRecord[]> {
   const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
   try {
-    const response = await authFetch(`${apiUrl}/api/projects/${encodeURIComponent(projectId)}/audit`);
+    const response = await authFetch(
+      `${apiUrl}/api/projects/${encodeURIComponent(projectId)}/audit`
+    );
     if (!response.ok) return [];
 
     const payload = asRecord(await response.json());
@@ -70,17 +129,29 @@ export async function fetchProjectAuditEvents(projectId: string): Promise<Projec
       if (!record) return [];
       const id = readString(record.id ?? record.eventId ?? record.event_id);
       if (!id) return [];
-      return [{
-        id,
-        type: readString(record.type ?? record.event_type ?? record.topic, 'project'),
-        action: readString(record.action ?? record.title ?? readString(record.type, 'Project event')),
-        description: readString(record.description ?? record.message) || undefined,
-        timestamp: readString(record.timestamp ?? record.created_at ?? record.ledgerClosedAt, new Date().toISOString()),
-        signer: readString(record.signer ?? record.signer_address ?? record.public_key) || undefined,
-        txHash: readString(record.txHash ?? record.tx_hash ?? record.transaction_hash) || undefined,
-        ledger: typeof record.ledger === 'number' || typeof record.ledger === 'string' ? record.ledger : undefined,
-        verified: typeof record.verified === 'boolean' ? record.verified : undefined,
-      }];
+      return [
+        {
+          id,
+          type: readString(record.type ?? record.event_type ?? record.topic, 'project'),
+          action: readString(
+            record.action ?? record.title ?? readString(record.type, 'Project event')
+          ),
+          description: readString(record.description ?? record.message) || undefined,
+          timestamp: readString(
+            record.timestamp ?? record.created_at ?? record.ledgerClosedAt,
+            new Date().toISOString()
+          ),
+          signer:
+            readString(record.signer ?? record.signer_address ?? record.public_key) || undefined,
+          txHash:
+            readString(record.txHash ?? record.tx_hash ?? record.transaction_hash) || undefined,
+          ledger:
+            typeof record.ledger === 'number' || typeof record.ledger === 'string'
+              ? record.ledger
+              : undefined,
+          verified: typeof record.verified === 'boolean' ? record.verified : undefined,
+        },
+      ];
     });
   } catch {
     return [];
@@ -107,15 +178,15 @@ export function calculateReputationTier(input: ReputationTierInput): ReputationT
     input.completion_rate !== undefined
       ? input.completion_rate
       : total > 0
-      ? (completed / total) * 100
-      : 100;
+        ? (completed / total) * 100
+        : 100;
 
   const disputeRate =
     input.dispute_rate !== undefined
       ? input.dispute_rate
       : total > 0
-      ? (disputed / total) * 100
-      : 0;
+        ? (disputed / total) * 100
+        : 0;
 
   // Gold Tier: 10+ completed, >=95% completion rate, <=5% dispute rate
   if (completed >= 10 && completionRate >= 95 && disputeRate <= 5) {
@@ -157,10 +228,8 @@ export function computeReputationStats(data: RawSettlementData): ReputationStats
       ? Math.max(completed + disputed, data.total_escrows)
       : completed + disputed;
 
-  const completion_rate =
-    total > 0 ? Number(((completed / total) * 100).toFixed(1)) : 100;
-  const dispute_rate =
-    total > 0 ? Number(((disputed / total) * 100).toFixed(1)) : 0;
+  const completion_rate = total > 0 ? Number(((completed / total) * 100).toFixed(1)) : 100;
+  const dispute_rate = total > 0 ? Number(((disputed / total) * 100).toFixed(1)) : 0;
   const dispute_free_ratio = Number(Math.max(0, 100 - dispute_rate).toFixed(1));
   const avg_approval_time_hours = data.avg_approval_time_hours ?? 36;
   const avg_turnaround_days = Number((avg_approval_time_hours / 24).toFixed(1));
@@ -257,7 +326,7 @@ export function deriveDeterministicReputation(
   } else if (variant === 1) {
     // Silver
     const completed = 6 + (absHash % 4);
-    const disputed = (absHash % 10 === 0) ? 1 : 0;
+    const disputed = absHash % 10 === 0 ? 1 : 0;
     return computeReputationStats({
       address,
       completed_escrows: completed,
@@ -303,7 +372,9 @@ export async function fetchReputationProfile(
 ): Promise<ReputationStats> {
   const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
   try {
-    const response = await authFetch(`${apiUrl}/api/users/${encodeURIComponent(address)}/reputation`);
+    const response = await authFetch(
+      `${apiUrl}/api/users/${encodeURIComponent(address)}/reputation`
+    );
     if (response.ok) {
       const data = await response.json();
       const stats = data.reputation || data;
@@ -322,4 +393,62 @@ export async function fetchReputationProfile(
   }
 
   return deriveDeterministicReputation(address, isTestnet);
+}
+
+export interface ProjectListFilters {
+  q?: string;
+  category?: string;
+  status?: string;
+  token?: string;
+  sort?: string;
+}
+
+/**
+ * Builds the query string for `GET /api/projects`. Search, category, status, token and sort are
+ * forwarded to the server so filtering applies across all pages; empty values and the "All"
+ * placeholder are omitted.
+ */
+export function buildProjectsQuery(
+  page: number,
+  limit: number,
+  filters: ProjectListFilters = {},
+  extra: Record<string, string | undefined> = {},
+): string {
+  const params = new URLSearchParams({ page: String(page), limit: String(limit) });
+  for (const [key, value] of Object.entries({ ...filters, ...extra })) {
+    const v = value?.trim();
+    if (v && v !== 'All') params.set(key, v);
+  }
+  return params.toString();
+}
+
+export interface EscrowCapitalEntry {
+  token: string;
+  locked: number;
+  contracts: number;
+}
+
+export interface EscrowSettlementDay {
+  date: string;
+  token: string;
+  volume: number;
+  transactions: number;
+  averageBudget: number;
+}
+
+export interface EscrowAnalytics {
+  capital: EscrowCapitalEntry[];
+  settlements: EscrowSettlementDay[];
+}
+
+export async function fetchEscrowAnalytics(signal?: AbortSignal): Promise<EscrowAnalytics> {
+  const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
+  const response = await authFetch(`${apiUrl}/api/analytics/escrow`, { signal });
+  if (!response.ok) {
+    throw new Error(`Failed to fetch escrow analytics (${response.status})`);
+  }
+  const data = asRecord(await response.json());
+  const capital = Array.isArray(data?.capital) ? (data.capital as EscrowCapitalEntry[]) : [];
+  const settlements = Array.isArray(data?.settlements) ? (data.settlements as EscrowSettlementDay[]) : [];
+  return { capital, settlements };
 }

@@ -15,6 +15,7 @@ import { useUnsavedChangesWarning } from '@/hooks/useUnsavedChangesWarning';
 
 import { SUPPORTED_TOKENS } from '@/config/tokens';
 import { HORIZON_URL } from '@/lib/soroban';
+import { amountsEqualExact, sumAmountsExact, formatStroopsToUnits } from '@/lib/stroops';
 
 export const DRAFT_STORAGE_KEY = 'trustpay_project_draft';
 
@@ -41,10 +42,10 @@ export function getBalanceShortfall(balance: number | null, budget: number): num
  * Returns the compact prefix badge label (`$`, `€`, or `XLM`) displayed inside amount inputs.
  */
 export function getCurrencySymbolPrefix(token: string | null | undefined): string {
-  const normalized = (token || "").trim().toUpperCase();
-  if (!normalized || normalized === "USDC" || normalized === "PYUSD") return "$";
-  if (normalized === "EURC") return "€";
-  if (normalized === "XLM") return "XLM";
+  const normalized = (token || '').trim().toUpperCase();
+  if (!normalized || normalized === 'USDC' || normalized === 'PYUSD') return '$';
+  if (normalized === 'EURC') return '€';
+  if (normalized === 'XLM') return 'XLM';
   return normalized;
 }
 
@@ -53,28 +54,28 @@ export function getCurrencySymbolPrefix(token: string | null | undefined): strin
  */
 export function getCurrencyInputPaddingClass(prefix: string): string {
   const len = prefix.trim().length;
-  if (len <= 1) return "pl-11";
-  if (len <= 3) return "pl-16";
-  return "pl-20";
+  if (len <= 1) return 'pl-11';
+  if (len <= 3) return 'pl-16';
+  return 'pl-20';
 }
 
 /**
  * Parses raw numeric text into a clean finite number (or `""` when cleared), stripping any stray
  * currency symbols, whitespace, or grouping commas.
  */
-export function parseCurrencyNumericInput(rawValue: string | number): number | "" {
-  if (typeof rawValue === "number") {
-    return Number.isFinite(rawValue) ? rawValue : "";
+export function parseCurrencyNumericInput(rawValue: string | number): number | '' {
+  if (typeof rawValue === 'number') {
+    return Number.isFinite(rawValue) ? rawValue : '';
   }
   const stripped = rawValue
-    .replace(/(?:^|[^a-zA-Z])(?:USDC|EURC|PYUSD|XLM)(?=[\s\d.,$€₱✦]|$)/gi, "")
-    .replace(/[$€₱✦,\s]/g, "")
+    .replace(/(?:^|[^a-zA-Z])(?:USDC|EURC|PYUSD|XLM)(?=[\s\d.,$€₱✦]|$)/gi, '')
+    .replace(/[$€₱✦,\s]/g, '')
     .trim();
-  if (stripped === "" || stripped === "-" || stripped === "." || stripped === "-.") {
-    return "";
+  if (stripped === '' || stripped === '-' || stripped === '.' || stripped === '-.') {
+    return '';
   }
   const parsed = Number(stripped);
-  return Number.isFinite(parsed) ? parsed : "";
+  return Number.isFinite(parsed) ? parsed : '';
 }
 
 export function isBalanceSufficient(balance: number | null, budget: number): boolean {
@@ -240,14 +241,8 @@ export function useCreateProjectForm() {
   const [currentStep, setCurrentStep] = useState<number>(1);
   const [draftSavedAt, setDraftSavedAt] = useState<string | null>(null);
   const unsavedWarning = useUnsavedChangesWarning({ isDirty });
-  
-  const {
-    isOnline,
-    persistDraft,
-    loadDraft,
-    removeDraft,
-    queueSubmission,
-  } = useOfflineSync({
+
+  const { isOnline, persistDraft, loadDraft, removeDraft, queueSubmission } = useOfflineSync({
     draftKey: 'create-project-draft',
     draftType: 'project',
     autoSyncOnOnline: true,
@@ -287,7 +282,8 @@ export function useCreateProjectForm() {
   useEffect(() => {
     let mounted = true;
     loadDraft<any>('create-project-draft').then((draft) => {
-      const saved = draft && typeof draft === 'object' && 'payload' in draft ? draft.payload : draft;
+      const saved =
+        draft && typeof draft === 'object' && 'payload' in draft ? draft.payload : draft;
       if (mounted && saved && typeof saved === 'object') {
         setFormData((prev) => ({
           ...prev,
@@ -305,7 +301,9 @@ export function useCreateProjectForm() {
   useEffect(() => {
     if (formData.title || formData.description || formData.budget > 0) {
       void persistDraft(formData, 'create-project-draft');
-      setDraftSavedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+      setDraftSavedAt(
+        new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+      );
     }
   }, [formData, persistDraft]);
 
@@ -314,7 +312,7 @@ export function useCreateProjectForm() {
     if (formData.yield_enabled && formData.budget > 0) {
       const days = calculateDaysFromDeadline(formData.deadline);
       // 70% of budget into Blend pool earning ~4.5% APY
-      const blendAmount = formData.budget * 0.70;
+      const blendAmount = formData.budget * 0.7;
       const estYield = (blendAmount * 0.045 * days) / 365;
       setFormData((prev) => ({ ...prev, estimated_yield: Number(estYield.toFixed(2)) }));
     } else {
@@ -322,7 +320,9 @@ export function useCreateProjectForm() {
     }
   }, [formData.budget, formData.deadline, formData.yield_enabled]);
 
-  const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => {
+  const handleChange = (
+    e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>
+  ) => {
     const { name, value } = e.target;
     setIsDirty(true);
     let newValue: any = value;
@@ -357,7 +357,10 @@ export function useCreateProjectForm() {
     if (e.target.files && e.target.files.length > 0) {
       const fileNames = Array.from(e.target.files).map((f) => f.name);
       setIsDirty(true);
-      setFormData((prev) => ({ ...prev, attachments: [...(prev.attachments || []), ...fileNames] }));
+      setFormData((prev) => ({
+        ...prev,
+        attachments: [...(prev.attachments || []), ...fileNames],
+      }));
       toast.success(`${fileNames.length} file(s) attached (mock)`);
     }
   };
@@ -484,8 +487,8 @@ export function useCreateProjectForm() {
 
       if (!res.ok) {
         if (data.details) {
-            console.error('Backend validation details:', data.details);
-            throw new Error(data.error || 'Backend validation failed');
+          console.error('Backend validation details:', data.details);
+          throw new Error(data.error || 'Backend validation failed');
         }
         throw new Error(data.error || 'Failed to create project');
       }
@@ -493,7 +496,7 @@ export function useCreateProjectForm() {
       await removeDraft('create-project-draft');
       setIsDirty(false);
       toast.success('Project created and escrow initialized successfully!');
-      
+
       // Redirect to milestones creation page
       if (data.project && data.project.id) {
         router.push(`/projects/${data.project.id}/milestones/create`);

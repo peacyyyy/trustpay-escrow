@@ -7,7 +7,7 @@ import { Pagination } from './Pagination';
 import { getPagination } from '@/lib/pagination';
 import { useRouter } from 'next/navigation';
 import { useWalletStore, useActiveWalletAddress, canRaiseDispute } from '@/store/walletStore';
-import { authFetch } from '@/lib/api';
+import { authFetch, buildProjectsQuery } from '@/lib/api';
 import { AccessibleModal } from '@/components/a11y/AccessibleModal';
 
 import { Milestone, Project, Applicant } from '@/types';
@@ -75,6 +75,7 @@ import { MilestoneCertificateButton } from '@/components/MilestoneCertificateBut
 import { TooltipHelper } from '@/components/TooltipHelper';
 import { Address, nativeToScVal, xdr } from '@stellar/stellar-sdk';
 import { SorobanResourceInspectorModal } from '@/components/SorobanResourceInspectorModal';
+import { useSorobanPreflightInspector } from '@/hooks/useSorobanPreflightInspector';
 
 export interface ClientDashboardProps {
   defaultTab?: ClientDashboardTab;
@@ -163,7 +164,16 @@ export function ClientDashboard({ defaultTab = 'projects' }: ClientDashboardProp
   const [pageSize, setPageSize] = useState(10);
   const listRef = useRef<HTMLDivElement>(null);
   const projectRequest = useRef(0);
+  const projectAbort = useRef<AbortController | null>(null);
   const [totalProjects, setTotalProjects] = useState(0);
+
+  // Debounce text search by 250ms before it is sent to the server
+  const [debouncedSearch, setDebouncedSearch] = useState(projectSearch);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(projectSearch), 250);
+    return () => clearTimeout(timer);
+  }, [projectSearch]);
+  useEffect(() => () => projectAbort.current?.abort(), []);
 
   // Selected project for Applicants view
   const [selectedProjectForApplicants, setSelectedProjectForApplicants] = useState<Project | null>(null);
@@ -324,49 +334,9 @@ export function ClientDashboard({ defaultTab = 'projects' }: ClientDashboardProp
     }
   };
 
-  // Soroban Resource Inspector — pre-flight simulation state
-  const [inspectorTransaction, setInspectorTransaction] = useState<{
-    contractAddress: string;
-    functionName: string;
-    args: xdr.ScVal[];
-    description: string;
-  } | null>(null);
-  const [inspectorResolve, setInspectorResolve] = useState<
-    ((fp: SorobanResourceFootprint | null) => void) | null
-  >(null);
-
-  /**
-   * Opens the Soroban Resource Inspector modal and waits for the user to
-   * proceed or cancel. Returns the footprint when the user clicks "Proceed
-   * to Signing", or null if they close the modal.
-   */
-  const runPreflightInspection = (tx: {
-    contractAddress: string;
-    functionName: string;
-    args: xdr.ScVal[];
-    description: string;
-  }): Promise<SorobanResourceFootprint | null> => {
-    return new Promise((resolve) => {
-      setInspectorTransaction(tx);
-      setInspectorResolve(() => resolve);
-    });
-  };
-
-  const handleInspectorClose = () => {
-    setInspectorTransaction(null);
-    if (inspectorResolve) {
-      inspectorResolve(null);
-      setInspectorResolve(null);
-    }
-  };
-
-  const handleInspectorProceed = (fp: SorobanResourceFootprint) => {
-    setInspectorTransaction(null);
-    if (inspectorResolve) {
-      inspectorResolve(fp);
-      setInspectorResolve(null);
-    }
-  };
+  // Soroban Resource Inspector — shared pre-flight simulation state
+  const { inspectorTransaction, runPreflightInspection, handleInspectorClose, handleInspectorProceed } =
+    useSorobanPreflightInspector();
 
   const { isOnline, persistDraft, loadDraft, removeDraft, queueSubmission } = useOfflineSync({
     draftKey: 'client-dashboard-project-draft',
@@ -440,11 +410,20 @@ export function ClientDashboard({ defaultTab = 'projects' }: ClientDashboardProp
   // Function to fetch real projects from backend
   const fetchBackendProjects = async (pageToFetch = currentPage, size = pageSize) => {
     const requestId = ++projectRequest.current;
+    // Cancel any superseded in-flight request so a slow older response cannot overwrite newer results
+    projectAbort.current?.abort();
+    const controller = new AbortController();
+    projectAbort.current = controller;
     setLoading(true);
     try {
       const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
-      const clientParam = activeWalletAddress ? `&client_address=${encodeURIComponent(activeWalletAddress)}` : '';
-      const res = await authFetch(`${apiUrl}/api/projects?page=${pageToFetch}&limit=${size}${clientParam}`);
+      const query = buildProjectsQuery(
+        pageToFetch,
+        size,
+        { q: debouncedSearch, token: projectToken },
+        { client_address: activeWalletAddress || undefined },
+      );
+      const res = await authFetch(`${apiUrl}/api/projects?${query}`, { signal: controller.signal });
       if (res.ok) {
         const data = await res.json();
         if (requestId !== projectRequest.current) return;
@@ -520,15 +499,17 @@ export function ClientDashboard({ defaultTab = 'projects' }: ClientDashboardProp
         }
       }
     } catch (err: any) {
+      if (controller.signal.aborted) return;
       if (requestId === projectRequest.current) toast.error('Could not fetch projects from backend');
     } finally {
       if (requestId === projectRequest.current) setLoading(false);
     }
   };
 
+  // Any filter change refetches from page 1
   useEffect(() => {
     fetchBackendProjects(1);
-  }, [address, activeWalletAddress]);
+  }, [address, activeWalletAddress, debouncedSearch, projectToken]);
 
   // Add Milestone to Form
   const handleAddMilestone = () => {

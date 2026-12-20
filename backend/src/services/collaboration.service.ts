@@ -8,10 +8,14 @@ import * as decoding from 'lib0/decoding';
 import * as encoding from 'lib0/encoding';
 import * as syncProtocol from 'y-protocols/sync';
 import * as awarenessProtocol from 'y-protocols/awareness';
+import { prisma } from '../config/prisma.js';
 import { env } from '../config/env.js';
 import { redisCache } from '../config/redis.js';
 import { logger } from '../shared/utils/logger.js';
 
+const SAVE_DELAY_MS = 250;
+const EVICTION_DELAY_MS = 60_000;
+const SNAPSHOT_ORIGIN = Symbol('collab-snapshot');
 const MESSAGE_SYNC = 0;
 const MESSAGE_AWARENESS = 1;
 const MESSAGE_QUERY_AWARENESS = 2;
@@ -69,10 +73,18 @@ export async function shutdownCollaboration(): Promise<void> {
       sub.disconnect();
     }
   }
-  for (const room of rooms.values()) {
-    room.awareness.destroy();
-    room.doc.destroy();
-  }
+  await Promise.all([...rooms].map(async ([roomId, room]) => {
+    clearTimeout(room.evictionTimer);
+    clearTimeout(room.saveTimer);
+    try {
+      await room.ready;
+      await flushRoom(roomId, room);
+    } finally {
+      clearTimeout(room.saveTimer);
+      room.awareness.destroy();
+      room.doc.destroy();
+    }
+  }));
   rooms.clear();
 }
 
@@ -80,19 +92,97 @@ interface CollaborationRoom {
   doc: Y.Doc;
   awareness: awarenessProtocol.Awareness;
   clients: Set<WebSocket>;
+  ready: Promise<void>;
+  dirty: boolean;
+  write: Promise<void>;
+  saveTimer?: ReturnType<typeof setTimeout>;
+  evictionTimer?: ReturnType<typeof setTimeout>;
 }
 
 const rooms = new Map<string, CollaborationRoom>();
 
+async function saveSnapshot(roomId: string, snapshot: Uint8Array): Promise<void> {
+  const store = prisma.collaborationDocument;
+  // Merge concurrent replica snapshots before publishing a new database revision.
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const existing = await store.findUnique({ where: { roomId } });
+    if (!existing) {
+      try {
+        await store.create({ data: { roomId, stateBase64: Buffer.from(snapshot).toString('base64') } });
+        return;
+      } catch (error) {
+        if ((error as { code?: string })?.code !== 'P2002') throw error;
+        continue;
+      }
+    }
+    const merged = Y.mergeUpdates([Buffer.from(existing.stateBase64, 'base64'), snapshot]);
+    const { count } = await store.updateMany({
+      where: { roomId, stateBase64: existing.stateBase64 },
+      data: { stateBase64: Buffer.from(merged).toString('base64') },
+    });
+    if (count) return;
+  }
+  throw new Error('Collaboration snapshot changed during save');
+}
+
+function scheduleSave(roomId: string, room: CollaborationRoom): void {
+  clearTimeout(room.saveTimer);
+  room.saveTimer = setTimeout(() => void flushRoom(roomId, room), SAVE_DELAY_MS);
+  room.saveTimer.unref();
+}
+
+function flushRoom(roomId: string, room: CollaborationRoom): Promise<void> {
+  clearTimeout(room.saveTimer);
+  room.write = room.write.then(async () => {
+    if (!room.dirty) return;
+    room.dirty = false;
+    try {
+      await saveSnapshot(roomId, Y.encodeStateAsUpdate(room.doc));
+    } catch (error) {
+      room.dirty = true;
+      logger.error('Unable to persist collaboration room', { roomId, error });
+      scheduleSave(roomId, room);
+    }
+  });
+  return room.write;
+}
+
+function scheduleEviction(roomId: string, room: CollaborationRoom): void {
+  room.evictionTimer = setTimeout(async () => {
+    if (room.clients.size || rooms.get(roomId) !== room) return;
+    await flushRoom(roomId, room);
+    if (room.clients.size || rooms.get(roomId) !== room) return;
+    if (room.dirty) {
+      scheduleEviction(roomId, room);
+      return;
+    }
+    room.awareness.destroy();
+    room.doc.destroy();
+    rooms.delete(roomId);
+  }, EVICTION_DELAY_MS);
+  room.evictionTimer.unref();
+}
+
 function getRoom(roomId: string): CollaborationRoom {
   const existing = rooms.get(roomId);
-  if (existing) return existing;
+  if (existing) {
+    clearTimeout(existing.evictionTimer);
+    return existing;
+  }
 
   const doc = new Y.Doc({ guid: `trustpay-scope-${roomId}` });
   const awareness = new awarenessProtocol.Awareness(doc);
-  const room: CollaborationRoom = { doc, awareness, clients: new Set() };
+  const ready = prisma.collaborationDocument.findUnique({ where: { roomId } }).then((saved) => {
+    if (saved) Y.applyUpdate(doc, Buffer.from(saved.stateBase64, 'base64'), SNAPSHOT_ORIGIN);
+  });
+  const room: CollaborationRoom = {
+    doc, awareness, clients: new Set(), ready, dirty: false, write: Promise.resolve(),
+  };
 
   doc.on('update', (update: Uint8Array, origin: unknown) => {
+    if (origin === SNAPSHOT_ORIGIN) return;
+    room.dirty = true;
+    scheduleSave(roomId, room);
     const encoder = encoding.createEncoder();
     encoding.writeVarUint(encoder, MESSAGE_SYNC);
     syncProtocol.writeUpdate(encoder, update);
@@ -145,11 +235,12 @@ function handleMessage(room: CollaborationRoom, ws: WebSocket, data: Buffer) {
   if (messageType === MESSAGE_SYNC) {
     const decoder = decoding.createDecoder(payload);
     const encoder = encoding.createEncoder();
+    encoding.writeVarUint(encoder, MESSAGE_SYNC);
     try {
       syncProtocol.readSyncMessage(decoder, encoder, room.doc, ws, (error: any) => {
         logger.warn(`Yjs sync message failed for collaboration room: ${error.message}`);
       });
-      if (encoding.length(encoder) > 0) {
+      if (encoding.length(encoder) > 1) {
         ws.send(encoding.toUint8Array(encoder));
       }
     } catch (error: any) {
@@ -173,8 +264,7 @@ function handleMessage(room: CollaborationRoom, ws: WebSocket, data: Buffer) {
   }
 }
 
-function handleConnection(ws: WebSocket, roomId: string) {
-  const room = getRoom(roomId);
+function handleConnection(ws: WebSocket, roomId: string, room: CollaborationRoom) {
   room.clients.add(ws);
   logger.info(`Collaboration client joined room ${roomId} (${room.clients.size} clients)`);
 
@@ -191,9 +281,9 @@ function handleConnection(ws: WebSocket, roomId: string) {
     room.clients.delete(ws);
     logger.info(`Collaboration client left room ${roomId} (${room.clients.size} clients)`);
     if (room.clients.size === 0) {
-      room.awareness.destroy();
-      room.doc.destroy();
-      rooms.delete(roomId);
+      if (rooms.get(roomId) !== room) return;
+      void flushRoom(roomId, room);
+      scheduleEviction(roomId, room);
     }
   });
 
@@ -206,7 +296,7 @@ export function attachCollaborationWebSocket(server: Server): WebSocketServer {
   ensureCollabBackplane();
   const wss = new WebSocketServer({ noServer: true });
 
-  server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+  server.on('upgrade', async (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     try {
       const host = req.headers.host || 'localhost';
       const url = new URL(req.url || '/', `http://${host}`);
@@ -217,9 +307,30 @@ export function attachCollaborationWebSocket(server: Server): WebSocketServer {
         return;
       }
 
+      const roomId = match[1];
+      const room = getRoom(roomId);
+      try {
+        await room.ready;
+      } catch (error) {
+        if (rooms.get(roomId) === room) {
+          rooms.delete(roomId);
+          clearTimeout(room.saveTimer);
+          room.awareness.destroy();
+          room.doc.destroy();
+        }
+        throw error;
+      }
+
+      if (socket.destroyed || rooms.get(roomId) !== room) {
+        if (!room.clients.size && rooms.get(roomId) === room) scheduleEviction(roomId, room);
+        socket.destroy();
+        return;
+      }
+
       wss.handleUpgrade(req, socket, head, (ws) => {
-        handleConnection(ws, match[1]);
+        handleConnection(ws, roomId, room);
       });
+      if (!room.clients.size) scheduleEviction(roomId, room);
     } catch (error: any) {
       logger.warn(`Collaboration upgrade failed: ${error.message}`);
       socket.destroy();

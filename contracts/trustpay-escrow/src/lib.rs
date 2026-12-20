@@ -4,6 +4,11 @@ use soroban_sdk::{
     Vec,
 };
 
+pub mod retainer;
+pub mod staking;
+pub use retainer::RetainerSchedule;
+pub use staking::{ArbiterBond, ArbiterStakingConfig, UNBONDING_COOLDOWN_SECS};
+
 #[cfg(test)]
 mod test;
 
@@ -136,6 +141,8 @@ pub struct Project {
     pub deadline: Option<u64>,
     pub use_global_arbiter_pool: bool,
     pub sequential_milestones: bool,
+    pub deadline: Option<u64>,
+    pub recipients: Option<Vec<RecipientShare>>,
 }
 
 #[contracttype]
@@ -437,6 +444,8 @@ impl TrustPayEscrow {
             deadline: None,
             use_global_arbiter_pool: false,
             sequential_milestones: false,
+            deadline: None,
+            recipients: None,
         };
 
         let count: u64 = env
@@ -607,6 +616,206 @@ impl TrustPayEscrow {
         Ok(())
     }
 
+    /// Creates a collaborative squad project with multi-recipient basis-point payout splits.
+    /// The first recipient in `recipients` is assigned as the lead freelancer (`project.freelancer`)
+    /// and receives any deterministic rounding remainder stroops so `sum(transfers) == payout_amount`.
+    pub fn create_collaborative_project(
+        env: Env,
+        client: Address,
+        recipients: Vec<RecipientShare>,
+        arbiter: Address,
+        token: Address,
+        milestone_amounts: Vec<i128>,
+        yield_enabled: bool,
+    ) -> u64 {
+        validate_recipients(&recipients);
+        let lead = recipients.get(0).unwrap().address;
+        let project_id = Self::create_project(
+            env.clone(),
+            client,
+            Some(lead),
+            arbiter,
+            token,
+            milestone_amounts,
+            yield_enabled,
+        );
+        let mut project: Project = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Project(project_id))
+            .unwrap();
+        project.recipients = Some(recipients.clone());
+        env.storage()
+            .persistent()
+            .set(&DataKey::Project(project_id), &project);
+
+        env.events().publish(
+            (symbol_short!("project"), symbol_short!("squad")),
+            (project_id, recipients),
+        );
+
+        project_id
+    }
+
+    /// Configures or updates multi-recipient basis-point payout splits on an active project.
+    /// Requires client authorization, plus current lead freelancer co-signature once assigned.
+    pub fn set_project_recipients(env: Env, project_id: u64, recipients: Vec<RecipientShare>) {
+        validate_recipients(&recipients);
+        let mut project: Project = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Project(project_id))
+            .unwrap();
+        project.client.require_auth();
+        if let Some(ref freelancer) = project.freelancer {
+            freelancer.require_auth();
+        }
+        assert!(project.state == ProjectState::Active, "Project is not active");
+
+        let lead = recipients.get(0).unwrap().address;
+        project.freelancer = Some(lead);
+        project.recipients = Some(recipients.clone());
+        env.storage()
+            .persistent()
+            .set(&DataKey::Project(project_id), &project);
+
+        env.events().publish(
+            (symbol_short!("project"), symbol_short!("squad")),
+            (project_id, recipients),
+        );
+    }
+
+    pub fn get_project_recipients(env: Env, project_id: u64) -> Option<Vec<RecipientShare>> {
+        let project: Project = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Project(project_id))
+            .unwrap();
+        project.recipients
+    }
+
+    /// Creates a project with an optional on-chain deadline timestamp.
+    pub fn create_project_with_deadline(
+        env: Env,
+        client: Address,
+        freelancer: Option<Address>,
+        arbiter: Address,
+        token: Address,
+        milestone_amounts: Vec<i128>,
+        yield_enabled: bool,
+        deadline: Option<u64>,
+    ) -> u64 {
+        if let Some(d) = deadline {
+            assert!(d > env.ledger().timestamp(), "Deadline must be in the future");
+        }
+        let project_id = Self::create_project(
+            env.clone(),
+            client,
+            freelancer,
+            arbiter,
+            token,
+            milestone_amounts,
+            yield_enabled,
+        );
+        if deadline.is_some() {
+            let mut project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
+            project.deadline = deadline;
+            env.storage().persistent().set(&DataKey::Project(project_id), &project);
+        }
+        project_id
+    }
+
+    /// Sets or extends the on-chain project deadline forward. Only callable by project.client.
+    pub fn extend_deadline(env: Env, project_id: u64, new_deadline: u64) {
+        let mut project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
+        project.client.require_auth();
+        assert!(project.state == ProjectState::Active, "Project is not active");
+        assert!(new_deadline > env.ledger().timestamp(), "Deadline must be in the future");
+
+        if let Some(current_deadline) = project.deadline {
+            assert!(new_deadline > current_deadline, "New deadline must be later than current deadline");
+        }
+
+        project.deadline = Some(new_deadline);
+        env.storage().persistent().set(&DataKey::Project(project_id), &project);
+
+        env.events().publish(
+            (symbol_short!("project"), symbol_short!("deadline")),
+            (project_id, new_deadline),
+        );
+    }
+
+    /// Allows the client to reclaim remaining unsubmitted Pending milestone funds after
+    /// deadline + 7-day grace period, provided no milestone is currently Submitted for review.
+    pub fn claim_expired_pending_funds(env: Env, project_id: u64) {
+        let mut project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
+        project.client.require_auth();
+        assert!(project.state == ProjectState::Active, "Project is not active");
+
+        let deadline = project.deadline.expect("Project deadline not set");
+        let grace_period: u64 = 7 * 24 * 60 * 60; // 7 days in seconds (604,800s)
+        let expiry = deadline.checked_add(grace_period).expect("Timestamp overflow");
+        assert!(
+            env.ledger().timestamp() > expiry,
+            "Deadline grace period has not elapsed"
+        );
+
+        let mut pending_refund: i128 = 0;
+        for m in project.milestones.iter() {
+            assert!(
+                m.state != MilestoneState::Submitted,
+                "Cannot claim while a milestone is submitted for review"
+            );
+            if m.state == MilestoneState::Pending || m.state == MilestoneState::InRevision {
+                pending_refund = pending_refund.checked_add(m.amount).expect("Refund overflow");
+            }
+        }
+
+        assert!(
+            pending_refund > 0 && pending_refund <= project.remaining_amount,
+            "No pending funds to refund"
+        );
+
+        project.remaining_amount = project
+            .remaining_amount
+            .checked_sub(pending_refund)
+            .expect("Remaining balance underflow");
+        project.state = ProjectState::Completed;
+
+        let mut total_out = pending_refund;
+        let mut client_yield_out: i128 = 0;
+        let mut platform_yield_out: i128 = 0;
+        if project.yield_enabled && project.accrued_yield > 0 {
+            let (client_yield, platform_yield) = split_70_30(project.accrued_yield);
+            client_yield_out = client_yield;
+            platform_yield_out = platform_yield;
+            total_out = total_out
+                .checked_add(project.accrued_yield)
+                .expect("Total out overflow");
+            project.accrued_yield = 0;
+        }
+
+        // Checks-Effects-Interactions: persist state & liability updates before external transfers
+        sub_locked_liability(&env, &project.token, total_out);
+        env.storage().persistent().set(&DataKey::Project(project_id), &project);
+
+        push_or_escrow_payout(&env, &project.token, &project.client, pending_refund);
+        if client_yield_out > 0 {
+            push_or_escrow_payout(&env, &project.token, &project.client, client_yield_out);
+        }
+        if platform_yield_out > 0 {
+            let platform_recipient = treasury_recipient(&env);
+            push_or_escrow_payout(&env, &project.token, &platform_recipient, platform_yield_out);
+        }
+
+        assert_token_solvency(&env, &project.token);
+
+        env.events().publish(
+            (symbol_short!("project"), symbol_short!("expired")),
+            (project_id, pending_refund),
+        );
+    }
+
     /// Atomic deposit-on-award (Option A): locks funds and binds winning freelancer in one atomic transaction.
     pub fn lock_escrow(
         env: Env,
@@ -672,6 +881,20 @@ impl TrustPayEscrow {
 
         project.remaining_amount = 0;
         project.state = ProjectState::Completed;
+
+        let mut total_out = refund_amount;
+        let yield_refund = if project.yield_enabled && project.accrued_yield > 0 {
+            let y = project.accrued_yield;
+            total_out = total_out.checked_add(y).expect("Total out overflow");
+            project.accrued_yield = 0;
+            y
+        } else {
+            0
+        };
+
+        // Checks-Effects-Interactions: persist state & liability updates before external transfers
+        sub_locked_liability(&env, &project.token, total_out);
+        env.storage().persistent().set(&DataKey::Project(project_id), &project);
 
         let token_client = token::Client::new(&env, &project.token);
         token_client.transfer(
@@ -1109,7 +1332,7 @@ impl TrustPayEscrow {
         if all_completed {
             project.state = ProjectState::Completed;
 
-            // Distribute accrued yield if yield is enabled
+            // Distribute accrued yield if yield is enabled (pull-fallback on regulated asset freeze)
             if project.yield_enabled && project.accrued_yield > 0 {
                 let (client_yield, platform_yield) = split_70_30(project.accrued_yield)?;
 
@@ -1140,11 +1363,232 @@ impl TrustPayEscrow {
 
         save_project(&env, project_id, &project);
 
+        // Release milestone funds to freelancer (pull-fallback if transfer fails)
+        push_or_escrow_payout(&env, &project.token, &freelancer, milestone.amount);
+        if client_yield_out > 0 {
+            push_or_escrow_payout(&env, &project.token, &project.client, client_yield_out);
+        }
+        if platform_yield_out > 0 {
+            let platform_recipient = treasury_recipient(&env);
+            push_or_escrow_payout(&env, &project.token, &platform_recipient, platform_yield_out);
+        }
+
+        assert_token_solvency(&env, &project.token);
+
         env.events().publish(
             (symbol_short!("milestone"), symbol_short!("approved")),
             (project_id, milestone_index),
         );
         Ok(())
+    }
+
+    /// Releases part of a Submitted milestone to the freelancer and moves the unpaid remainder
+    /// into `InRevision`, resetting `submitted_at` so the 7-day auto-release timer restarts.
+    pub fn approve_partial_milestone(
+        env: Env,
+        project_id: u64,
+        milestone_index: u32,
+        release_amount: i128,
+    ) {
+        let mut project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
+
+        project.client.require_auth();
+        assert!(project.state == ProjectState::Active, "Project is not active");
+
+        let mut milestone = project.milestones.get(milestone_index).unwrap();
+        assert!(milestone.state == MilestoneState::Submitted, "Milestone not submitted");
+        assert!(
+            release_amount > 0 && release_amount < milestone.amount,
+            "Partial release must be between 0 and the milestone amount"
+        );
+
+        milestone.amount = milestone
+            .amount
+            .checked_sub(release_amount)
+            .expect("Milestone amount underflow");
+        milestone.state = MilestoneState::InRevision;
+        milestone.submitted_at = 0; // Resets 7-day auto-release timelock
+        project.milestones.set(milestone_index, milestone);
+
+        assert!(project.remaining_amount >= release_amount, "Insufficient escrow balance");
+        project.remaining_amount = project
+            .remaining_amount
+            .checked_sub(release_amount)
+            .expect("Remaining balance underflow");
+
+        let freelancer = project.freelancer.as_ref().expect("Freelancer not assigned yet");
+        push_or_escrow_payout(&env, &project.token, freelancer, release_amount);
+
+        sub_locked_liability(&env, &project.token, release_amount);
+        assert_token_solvency(&env, &project.token);
+
+        env.storage().persistent().set(&DataKey::Project(project_id), &project);
+
+        env.events().publish(
+            (symbol_short!("milestone"), symbol_short!("part_app")),
+            (project_id, milestone_index, release_amount),
+        );
+    }
+
+    /// Atomically approves and settles up to `MAX_BATCH_APPROVALS` (20) submitted milestones
+    /// across one or multiple projects owned by `client` in a single transaction.
+    /// Coalesces storage reads/writes and payouts per project while emitting individual
+    /// `("milestone", "approved")` events for indexer compatibility.
+    pub fn batch_approve_milestones(
+        env: Env,
+        client: Address,
+        approvals: Vec<(u64, u32)>,
+    ) -> u32 {
+        client.require_auth();
+
+        let count = approvals.len();
+        assert!(count > 0, "Batch approvals cannot be empty");
+        assert!(
+            count <= MAX_BATCH_APPROVALS,
+            "Batch exceeds maximum of 20 approvals"
+        );
+
+        // Reject duplicate (project_id, milestone_index) pairs before mutating any state
+        for i in 0..count {
+            let item_i = approvals.get(i).unwrap();
+            for j in (i + 1)..count {
+                let item_j = approvals.get(j).unwrap();
+                assert!(item_i != item_j, "Duplicate milestone in batch");
+            }
+        }
+
+        // Collect unique project IDs in first-seen order to coalesce storage writes per project
+        let mut unique_projects: Vec<u64> = Vec::new(&env);
+        for item in approvals.iter() {
+            let (pid, _) = item;
+            let mut seen = false;
+            for existing in unique_projects.iter() {
+                if existing == pid {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
+                unique_projects.push_back(pid);
+            }
+        }
+
+        for project_id in unique_projects.iter() {
+            let mut project: Project = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Project(project_id))
+                .expect("Project not found");
+
+            assert!(project.client == client, "Caller is not the project client");
+            assert!(project.state == ProjectState::Active, "Project is not active");
+
+            let freelancer = project
+                .freelancer
+                .clone()
+                .expect("Freelancer not assigned yet");
+
+            let mut project_payout: i128 = 0;
+            let mut approved_indices: Vec<u32> = Vec::new(&env);
+
+            for item in approvals.iter() {
+                let (pid, milestone_index) = item;
+                if pid != project_id {
+                    continue;
+                }
+                let mut milestone = project
+                    .milestones
+                    .get(milestone_index)
+                    .expect("Invalid milestone index");
+                assert!(
+                    milestone.state == MilestoneState::Submitted,
+                    "Milestone not submitted"
+                );
+
+                milestone.state = MilestoneState::Approved;
+                project.milestones.set(milestone_index, milestone.clone());
+
+                assert!(
+                    project.remaining_amount >= milestone.amount,
+                    "Insufficient escrow balance"
+                );
+                project.remaining_amount = project
+                    .remaining_amount
+                    .checked_sub(milestone.amount)
+                    .expect("Remaining balance underflow");
+
+                project_payout = project_payout
+                    .checked_add(milestone.amount)
+                    .expect("Batch payout overflow");
+                approved_indices.push_back(milestone_index);
+            }
+
+            let mut total_out = project_payout;
+            let mut client_yield_out: i128 = 0;
+            let mut platform_yield_out: i128 = 0;
+
+            // Check if all milestones on this project are now approved and settle yield
+            let mut all_completed = true;
+            for m in project.milestones.iter() {
+                if m.state != MilestoneState::Approved {
+                    all_completed = false;
+                    break;
+                }
+            }
+            if all_completed {
+                project.state = ProjectState::Completed;
+
+                if project.yield_enabled && project.accrued_yield > 0 {
+                    let (client_yield, platform_yield) = split_70_30(project.accrued_yield);
+                    client_yield_out = client_yield;
+                    platform_yield_out = platform_yield;
+                    total_out = total_out
+                        .checked_add(project.accrued_yield)
+                        .expect("Total out overflow");
+                    project.accrued_yield = 0;
+                }
+            }
+
+            // Checks-Effects-Interactions: persist state & liability updates before external transfers
+            sub_locked_liability(&env, &project.token, total_out);
+            env.storage()
+                .persistent()
+                .set(&DataKey::Project(project_id), &project);
+
+            let token_client = token::Client::new(&env, &project.token);
+            token_client.transfer(
+                &env.current_contract_address(),
+                &freelancer,
+                &project_payout,
+            );
+            if client_yield_out > 0 {
+                token_client.transfer(
+                    &env.current_contract_address(),
+                    &project.client,
+                    &client_yield_out,
+                );
+            }
+            if platform_yield_out > 0 {
+                let platform_recipient = treasury_recipient(&env);
+                token_client.transfer(
+                    &env.current_contract_address(),
+                    &platform_recipient,
+                    &platform_yield_out,
+                );
+            }
+
+            assert_token_solvency(&env, &project.token);
+
+            // Emit standard ("milestone", "approved") events for every item for indexer parity
+            for milestone_index in approved_indices.iter() {
+                env.events().publish(
+                    (symbol_short!("milestone"), symbol_short!("approved")),
+                    (project_id, milestone_index),
+                );
+            }
+        }
+
+        count
     }
 
     /// Automatically releases milestone escrow funds to the freelancer once the 7-day review timelock expires.
@@ -1244,9 +1688,21 @@ impl TrustPayEscrow {
 
         save_project(&env, project_id, &project);
 
+        // Release milestone funds to freelancer (pull-fallback if transfer fails)
+        push_or_escrow_payout(&env, &project.token, &freelancer, milestone.amount);
+        if client_yield_out > 0 {
+            push_or_escrow_payout(&env, &project.token, &project.client, client_yield_out);
+        }
+        if platform_yield_out > 0 {
+            let platform_recipient = treasury_recipient(&env);
+            push_or_escrow_payout(&env, &project.token, &platform_recipient, platform_yield_out);
+        }
+
+        assert_token_solvency(&env, &project.token);
+
         env.events().publish(
             (symbol_short!("milestone"), symbol_short!("auto_rel")),
-            (project_id, milestone_index),
+            (project_id, milestone_index, milestone.amount),
         );
         Ok(())
     }
@@ -1268,11 +1724,30 @@ impl TrustPayEscrow {
         project.dispute_raised_at = env.ledger().timestamp();
         save_project(&env, project_id, &project);
 
+        staking::on_dispute_raised(&env, &project);
+
         env.events().publish(
             (symbol_short!("project"), symbol_short!("disputed")),
             (project_id, caller),
         );
         Ok(())
+    }
+
+    /// Sets the optional arbiter fee (in bps, capped at `MAX_ARBITER_FEE_BPS`) paid only on active
+    /// arbiter rulings. Requires client auth, plus the freelancer's co-signature once assigned.
+    pub fn set_arbiter_fee_bps(env: Env, project_id: u64, fee_bps: u32) {
+        let project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
+        project.client.require_auth();
+        if let Some(ref freelancer) = project.freelancer {
+            freelancer.require_auth();
+        }
+        assert!(project.state == ProjectState::Active, "Project is not active");
+        assert!(fee_bps <= MAX_ARBITER_FEE_BPS, "Arbiter fee exceeds 500 bps cap");
+        env.storage().persistent().set(&DataKey::ArbiterFeeBps(project_id), &fee_bps);
+    }
+
+    pub fn get_arbiter_fee_bps(env: Env, project_id: u64) -> u32 {
+        env.storage().persistent().get(&DataKey::ArbiterFeeBps(project_id)).unwrap_or(0)
     }
 
     pub fn resolve_dispute(
@@ -1289,6 +1764,8 @@ impl TrustPayEscrow {
         }
 
         project.arbiter.require_auth();
+        let mut ruling_arbiters = Vec::new(&env);
+        ruling_arbiters.push_back(project.arbiter.clone());
         execute_dispute_settlement(
             &env,
             project_id,
@@ -1322,6 +1799,9 @@ impl TrustPayEscrow {
             return Err(EscrowError::ArbiterNotAuthorized);
         }
 
+        let mut ruling_arbiters = Vec::new(&env);
+        ruling_arbiters.push_back(arbiter1);
+        ruling_arbiters.push_back(arbiter2);
         execute_dispute_settlement(
             &env,
             project_id,
@@ -1353,6 +1833,8 @@ impl TrustPayEscrow {
 
         // Reject invalid or under-allocated rulings before storing the first vote.
         validate_dispute_resolution(&project, client_amount, freelancer_amount)?;
+
+        staking::record_dispute_voter(&env, project_id, &arbiter);
 
         let existing_proposal_opt: Option<DisputeRulingProposal> = env
             .storage()
@@ -1419,9 +1901,55 @@ impl TrustPayEscrow {
             .get(&DataKey::DisputeProposal(project_id))
     }
 
+    /// Returns a `Disputed` project to `Active` when both client and freelancer agree,
+    /// clearing the dispute timestamp and any pending arbiter ruling proposal.
+    pub fn resume_disputed_project(env: Env, project_id: u64) {
+        let mut project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
+        project.client.require_auth();
+        let freelancer = project.freelancer.clone().expect("Freelancer not assigned yet");
+        freelancer.require_auth();
+        assert!(project.state == ProjectState::Disputed, "Project is not disputed");
+
+        project.state = ProjectState::Active;
+        project.dispute_raised_at = 0;
+        env.storage().persistent().set(&DataKey::Project(project_id), &project);
+        env.storage().persistent().remove(&DataKey::DisputeProposal(project_id));
+
+        // Release arbiter dispute locks without crediting any ruling.
+        staking::on_dispute_resolved_by_arbiters(&env, project_id, &project, &Vec::new(&env));
+
+        env.events().publish(
+            (symbol_short!("project"), symbol_short!("resumed")),
+            (project_id,),
+        );
+    }
+
+    /// Settles the full remaining escrow by mutual agreement of client and freelancer,
+    /// without waiting for an arbiter and without any arbiter fee.
+    pub fn settle_dispute_mutually(
+        env: Env,
+        project_id: u64,
+        client_amount: i128,
+        freelancer_amount: i128,
+    ) {
+        let project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
+        project.client.require_auth();
+        let freelancer = project.freelancer.clone().expect("Freelancer not assigned yet");
+        freelancer.require_auth();
+        assert!(project.state == ProjectState::Disputed, "Project is not disputed");
+
+        let total = client_amount
+            .checked_add(freelancer_amount)
+            .expect("Resolution amount overflow");
+        assert!(total == project.remaining_amount, "Settlement must equal remaining amount");
+
+        execute_dispute_settlement(&env, project_id, client_amount, freelancer_amount, None, &Vec::new(&env));
+        staking::on_dispute_resolved_by_arbiters(&env, project_id, &project, &Vec::new(&env));
+    }
+
     /// 14-day inactivity timeout: if arbiters fail to rule within 14 days of raise_dispute,
     /// allows any party (client, freelancer, or relayer) to resolve the dispute by safely refunding
-    /// 50/50 or defaulting to a 100% client refund.
+    /// 50/50 or defaulting to a 100% client refund, and slashes non-voting assigned arbiters.
     pub fn resolve_dispute_timeout(
         env: Env,
         project_id: u64,
@@ -1457,6 +1985,7 @@ impl TrustPayEscrow {
             (project.remaining_amount, 0)
         };
 
+        // No arbiter ruled, so no arbiter fee is charged on a timeout settlement.
         execute_dispute_settlement(
             &env,
             project_id,
@@ -1464,6 +1993,8 @@ impl TrustPayEscrow {
             freelancer_amount,
             platform,
         )?;
+
+        staking::on_dispute_timeout_slash(&env, project_id, &project);
 
         env.events().publish(
             (symbol_short!("dispute"), symbol_short!("timeout")),
@@ -1751,9 +2282,40 @@ fn execute_dispute_settlement(
         .persistent()
         .remove(&DataKey::DisputeProposal(project_id));
 
-    env.events().publish(
-        (symbol_short!("project"), symbol_short!("resolved")),
-        (project_id, client_amount, freelancer_amount),
+fn get_locked_liability(env: &Env, token: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::LockedLiability(token.clone()))
+        .unwrap_or(0)
+}
+
+pub(crate) fn add_locked_liability(env: &Env, token: &Address, amount: i128) {
+    assert!(amount >= 0, "Liability addition cannot be negative");
+    let current = get_locked_liability(env, token);
+    let updated = current.checked_add(amount).expect("Locked liability overflow");
+    env.storage()
+        .persistent()
+        .set(&DataKey::LockedLiability(token.clone()), &updated);
+}
+
+pub(crate) fn sub_locked_liability(env: &Env, token: &Address, amount: i128) {
+    assert!(amount >= 0, "Liability subtraction cannot be negative");
+    let current = get_locked_liability(env, token);
+    let updated = current.checked_sub(amount).expect("Locked liability underflow");
+    env.storage()
+        .persistent()
+        .set(&DataKey::LockedLiability(token.clone()), &updated);
+}
+
+pub(crate) fn assert_token_solvency(env: &Env, token: &Address) {
+    let token_client = token::Client::new(env, token);
+    let contract_balance = token_client.balance(&env.current_contract_address());
+    let total_liability = get_locked_liability(env, token)
+        .checked_add(get_total_claimable(env, token))
+        .expect("Total liability overflow");
+    assert!(
+        contract_balance >= total_liability,
+        "Contract token balance below total locked liability"
     );
     Ok(())
 }
@@ -1822,4 +2384,78 @@ fn assert_token_solvency(env: &Env, token: &Address) -> Result<(), EscrowError> 
         return Err(EscrowError::InsufficientBalance);
     }
     Ok(())
+}
+
+pub(crate) fn transfer_in_and_verify_delta(
+    env: &Env,
+    token: &Address,
+    from: &Address,
+    expected_amount: i128,
+) {
+    assert!(expected_amount > 0, "Deposit amount must be positive");
+    let token_client = token::Client::new(env, token);
+    let contract_addr = env.current_contract_address();
+    let bal_before = token_client.balance(&contract_addr);
+    token_client.transfer(from, &contract_addr, &expected_amount);
+    let bal_after = token_client.balance(&contract_addr);
+    let delta = bal_after.checked_sub(bal_before).expect("Balance underflow");
+    assert!(
+        delta == expected_amount,
+        "Actual token transfer delta does not match expected amount"
+    );
+}
+
+fn get_claimable_payout(env: &Env, recipient: &Address, token: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::ClaimablePayout(recipient.clone(), token.clone()))
+        .unwrap_or(0)
+}
+
+fn get_total_claimable(env: &Env, token: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::TotalClaimable(token.clone()))
+        .unwrap_or(0)
+}
+
+fn add_total_claimable(env: &Env, token: &Address, amount: i128) {
+    assert!(amount >= 0, "Claimable addition cannot be negative");
+    let current = get_total_claimable(env, token);
+    let updated = current.checked_add(amount).expect("Total claimable overflow");
+    env.storage()
+        .persistent()
+        .set(&DataKey::TotalClaimable(token.clone()), &updated);
+}
+
+fn sub_total_claimable(env: &Env, token: &Address, amount: i128) {
+    assert!(amount >= 0, "Claimable subtraction cannot be negative");
+    let current = get_total_claimable(env, token);
+    let updated = current.checked_sub(amount).expect("Total claimable underflow");
+    env.storage()
+        .persistent()
+        .set(&DataKey::TotalClaimable(token.clone()), &updated);
+}
+
+pub(crate) fn push_or_escrow_payout(env: &Env, token: &Address, recipient: &Address, amount: i128) {
+    if amount <= 0 {
+        return;
+    }
+    let token_client = token::Client::new(env, token);
+    if token_client
+        .try_transfer(&env.current_contract_address(), recipient, &amount)
+        .is_err()
+    {
+        let existing = get_claimable_payout(env, recipient, token);
+        let updated = existing.checked_add(amount).expect("Claimable payout overflow");
+        env.storage().persistent().set(
+            &DataKey::ClaimablePayout(recipient.clone(), token.clone()),
+            &updated,
+        );
+        add_total_claimable(env, token, amount);
+        env.events().publish(
+            (symbol_short!("payout"), symbol_short!("escrowed")),
+            (recipient.clone(), token.clone(), amount),
+        );
+    }
 }

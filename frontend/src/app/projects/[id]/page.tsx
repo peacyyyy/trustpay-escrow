@@ -8,12 +8,14 @@ import { ProjectAuditLog } from '@/components/ProjectAuditLog';
 import { CalendarExportButton } from '@/components/CalendarExportButton';
 import { ContractSecurityModal } from '@/components/ContractSecurityModal';
 import { MutualCancellationModal } from '@/components/MutualCancellationModal';
+import { toSafeExternalUrl } from '@/lib/validators';
+import { SafeUrlBadge } from '@/components/SafeUrlBadge';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useSyncExternalStore } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
-import { nativeToScVal, xdr } from '@stellar/stellar-sdk';
+import { Address, nativeToScVal, xdr } from '@stellar/stellar-sdk';
 
 import { Milestone, Project } from '@/types';
 import { ImageLightboxModal } from '@/components/ImageLightboxModal';
@@ -31,6 +33,9 @@ import { authFetch } from '@/lib/api';
 import { CryptoId } from '@/components/ui/CryptoId';
 
 import { useEscapeKey } from '@/hooks/useEscapeKey';
+import { useProjectRealtimeSync, applyOnchainPatch } from '@/hooks/useProjectRealtimeSync';
+import { useSorobanPreflightInspector } from '@/hooks/useSorobanPreflightInspector';
+import { parseUnitsToStroops } from '@/lib/stroops';
 import { useA11yAnnouncer } from '@/components/A11yLiveAnnouncer';
 import { MilestoneCertificateButton } from '@/components/MilestoneCertificateButton';
 import { SUPPORTED_TOKENS } from '@/config/tokens';
@@ -53,7 +58,10 @@ import { DeliverableDiffViewer } from '@/components/DeliverableDiffViewer';
 import { SorobanEventStreamDrawer } from '@/components/SorobanEventStreamDrawer';
 import { MilestoneGanttChart } from '@/components/MilestoneGanttChart';
 import { DeliverableChecksums } from '@/components/FileChecksumBadge';
-import { GitRepoMilestoneConnector, GitDeliverableBadge } from '@/components/GitRepoMilestoneConnector';
+import {
+  GitRepoMilestoneConnector,
+  GitDeliverableBadge,
+} from '@/components/GitRepoMilestoneConnector';
 import {
   RequestRevisionModal,
   type RevisionRequestPayload,
@@ -104,14 +112,22 @@ export default function ProjectDetailsPage() {
   // Drag-and-drop reorder state for milestone cards (#314)
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
-  const [reduceMotion, setReduceMotion] = useState(false);
+  // Subscribe to the media query instead of calling setState synchronously in an effect.
+  const reduceMotion = useSyncExternalStore(
+    (onChange) => {
+      const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+      mq.addEventListener?.('change', onChange);
+      return () => mq.removeEventListener?.('change', onChange);
+    },
+    () => window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+    () => false
+  );
 
+  // Render-safe clock for the 7-day timelock check (Date.now() must not run during render).
+  const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
-    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
-    setReduceMotion(mq.matches);
-    const handler = (e: MediaQueryListEvent) => setReduceMotion(e.matches);
-    mq.addEventListener?.('change', handler);
-    return () => mq.removeEventListener?.('change', handler);
+    const timer = setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => clearInterval(timer);
   }, []);
 
   const [showReviewModal, setShowReviewModal] = useState(false);
@@ -223,21 +239,29 @@ export default function ProjectDetailsPage() {
     fetchProject();
   }, [projectId]);
 
+  // Shared pre-flight simulation: every on-chain action below is gated on the user proceeding
+  const { inspectorTransaction, runPreflightInspection, handleInspectorClose, handleInspectorProceed } =
+    useSorobanPreflightInspector();
+
+  // Patch live on-chain updates into state in place (no skeleton flicker / full refetch)
+  useProjectRealtimeSync(projectId, (payload) => {
+    setProject((prev) => (prev ? applyOnchainPatch(prev, payload) : prev));
+  });
+
   // Prompt for review when project is completed (#312)
   useEffect(() => {
     if (!project || project.status !== 'completed' || !address) return;
-    
+
     const isClientUser = Boolean(
-      address && (
-        (project.client_address && address.toUpperCase() === project.client_address.toUpperCase()) ||
-        activeRole === 'client'
-      )
+      address &&
+      ((project.client_address && address.toUpperCase() === project.client_address.toUpperCase()) ||
+        activeRole === 'client')
     );
     const isFreelancerUser = Boolean(
-      address && (
-        (project.freelancer_address && address.toUpperCase() === project.freelancer_address.toUpperCase()) ||
-        activeRole === 'freelancer'
-      )
+      address &&
+      ((project.freelancer_address &&
+        address.toUpperCase() === project.freelancer_address.toUpperCase()) ||
+        activeRole === 'freelancer')
     );
 
     // Check if user has already reviewed (would need API call in real implementation)
@@ -245,7 +269,7 @@ export default function ProjectDetailsPage() {
     if (isClientUser || isFreelancerUser) {
       const reviewedKey = `reviewed-${projectId}-${address}`;
       const hasReviewed = window.localStorage.getItem(reviewedKey);
-      
+
       if (!hasReviewed) {
         // Small delay to let UI settle
         const timer = setTimeout(() => {
@@ -277,15 +301,30 @@ export default function ProjectDetailsPage() {
     return (
       <div className="min-h-screen bg-slate-900 text-white flex flex-col items-center justify-center p-6 text-center">
         <div className="w-16 h-16 bg-red-500/10 text-red-400 rounded-2xl flex items-center justify-center mb-4 border border-red-500/20">
-          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-8 h-8">
-            <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m9-.75a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9 3.75h.008v.008H12v-.008Z" />
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            fill="none"
+            viewBox="0 0 24 24"
+            strokeWidth={1.5}
+            stroke="currentColor"
+            className="w-8 h-8"
+          >
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              d="M12 9v3.75m9-.75a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9 3.75h.008v.008H12v-.008Z"
+            />
           </svg>
         </div>
         <h1 className="text-2xl font-bold mb-2">Project Not Found</h1>
         <p className="text-slate-400 max-w-md mb-6">
-          We couldn&apos;t find details for project ID <code className="text-indigo-400">{projectId}</code>.
+          We couldn&apos;t find details for project ID{' '}
+          <code className="text-indigo-400">{projectId}</code>.
         </p>
-        <Button onClick={() => router.push('/')} className="bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl">
+        <Button
+          onClick={() => router.push('/')}
+          className="bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl"
+        >
           Return Home
         </Button>
       </div>
@@ -293,27 +332,27 @@ export default function ProjectDetailsPage() {
   }
 
   const isClient = Boolean(
-    address && (
-      (project.client_address && address.toUpperCase() === project.client_address.toUpperCase()) ||
-      activeRole === 'client'
-    )
+    address &&
+    ((project.client_address && address.toUpperCase() === project.client_address.toUpperCase()) ||
+      activeRole === 'client')
   );
 
   const isFreelancer = Boolean(
-    address && (
-      (project.freelancer_address && address.toUpperCase() === project.freelancer_address.toUpperCase()) ||
-      activeRole === 'freelancer'
-    )
+    address &&
+    ((project.freelancer_address &&
+      address.toUpperCase() === project.freelancer_address.toUpperCase()) ||
+      activeRole === 'freelancer')
   );
 
   const isArbiter = Boolean(
-    address && (
-      (project.arbiter_address && address.toUpperCase() === project.arbiter_address.toUpperCase()) ||
-      address.toUpperCase() === DEFAULT_ARBITER_ADDRESS.toUpperCase()
-    )
+    address &&
+    ((project.arbiter_address && address.toUpperCase() === project.arbiter_address.toUpperCase()) ||
+      address.toUpperCase() === DEFAULT_ARBITER_ADDRESS.toUpperCase())
   );
 
-  const hasOnChainEscrow = Boolean(project.project_id_onchain !== undefined && project.project_id_onchain !== null);
+  const hasOnChainEscrow = Boolean(
+    project.project_id_onchain !== undefined && project.project_id_onchain !== null
+  );
   const editableMilestones = Boolean(project?.status === 'draft' && isClient);
 
   const handleDragStart = (e: React.DragEvent<HTMLDivElement>, index: number) => {
@@ -344,7 +383,9 @@ export default function ProjectDetailsPage() {
     setDraggedIndex(null);
     setDragOverIndex(null);
 
-    const milestones = [...(project?.milestones || [])].sort((a, b) => a.milestone_index - b.milestone_index);
+    const milestones = [...(project?.milestones || [])].sort(
+      (a, b) => a.milestone_index - b.milestone_index
+    );
     const [removed] = milestones.splice(fromIndex, 1);
     milestones.splice(targetIndex, 0, removed);
     const reordered = milestones.map((m, i) => ({ ...m, milestone_index: i }));
@@ -389,9 +430,10 @@ export default function ProjectDetailsPage() {
       return;
     }
 
-    const milestoneAmounts = (project.milestones && project.milestones.length > 0)
-      ? project.milestones.map((m) => Number(m.amount))
-      : [Number(project.budget) || 100];
+    const milestoneAmounts =
+      project.milestones && project.milestones.length > 0
+        ? project.milestones.map((m) => Number(m.amount))
+        : [Number(project.budget) || 100];
 
     const tokenConfig = SUPPORTED_TOKENS[tokenSymbol] || SUPPORTED_TOKENS.USDC;
 
@@ -415,7 +457,12 @@ export default function ProjectDetailsPage() {
 
       celebrateEscrow();
       const onChainId = res.onChainProjectId ? Number(res.onChainProjectId) : 1;
-      setTxState((prev) => ({ ...prev, stage: 'success', txHash: res.txHash, message: `Escrow project #${onChainId} created on Stellar!` }));
+      setTxState((prev) => ({
+        ...prev,
+        stage: 'success',
+        txHash: res.txHash,
+        message: `Escrow project #${onChainId} created on Stellar!`,
+      }));
 
       // Update backend metadata
       const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
@@ -457,6 +504,18 @@ export default function ProjectDetailsPage() {
       `milestone-${activeDeliverableModal.id}-${Date.now()}`;
     const finalHash = await computeDeliverableHash(sourceForHash);
 
+    const submitFootprint = await runPreflightInspection({
+      contractAddress: DEFAULT_ESCROW_CONTRACT_ID,
+      functionName: 'submit_milestone',
+      args: [
+        nativeToScVal(BigInt(onChainId), { type: 'u64' }),
+        nativeToScVal(Number(activeDeliverableModal.milestone_index), { type: 'u32' }),
+        nativeToScVal(finalHash, { type: 'string' }),
+      ],
+      description: `Submit deliverable for milestone #${activeDeliverableModal.milestone_index + 1}`,
+    });
+    if (!submitFootprint) return;
+
     setTxState({
       isOpen: true,
       stage: 'preparing',
@@ -495,7 +554,9 @@ export default function ProjectDetailsPage() {
         }),
       });
 
-      toast.success('Deliverable submitted on-chain with cryptographic hash! Timelock countdown activated.');
+      toast.success(
+        'Deliverable submitted on-chain with cryptographic hash! Timelock countdown activated.'
+      );
       setActiveDeliverableModal(null);
       setDeliverableUrl('');
       setDeliverableHash('');
@@ -516,6 +577,17 @@ export default function ProjectDetailsPage() {
     }
 
     const onChainId = project.project_id_onchain ?? 1;
+
+    const revisionFootprint = await runPreflightInspection({
+      contractAddress: DEFAULT_ESCROW_CONTRACT_ID,
+      functionName: 'request_revision',
+      args: [
+        nativeToScVal(BigInt(onChainId), { type: 'u64' }),
+        nativeToScVal(Number(activeRevisionModal.milestone_index), { type: 'u32' }),
+      ],
+      description: `Request revision for milestone #${activeRevisionModal.milestone_index + 1}`,
+    });
+    if (!revisionFootprint) return;
 
     setTxState({
       isOpen: true,
@@ -558,7 +630,9 @@ export default function ProjectDetailsPage() {
         }),
       });
 
-      toast.success('Revision requested on-chain! Timelock paused while freelancer works on updates.');
+      toast.success(
+        'Revision requested on-chain! Timelock paused while freelancer works on updates.'
+      );
       setActiveRevisionModal(null);
       await fetchProject();
     } catch (err: any) {
@@ -569,11 +643,7 @@ export default function ProjectDetailsPage() {
 
   // Drag-to-reschedule on draft timelines (#154). Draft dates are local until
   // the escrow is funded, so the updated project state stays on this page.
-  const handleRescheduleMilestone = (
-    milestone: Milestone,
-    startDate: string,
-    dueDate: string
-  ) => {
+  const handleRescheduleMilestone = (milestone: Milestone, startDate: string, dueDate: string) => {
     setProject((prev) =>
       prev
         ? {
@@ -595,7 +665,9 @@ export default function ProjectDetailsPage() {
     const milestones = project?.milestones ?? [];
     if (
       milestones.some((milestone) => milestone.id === released.id) &&
-      milestones.every((milestone) => milestone.id === released.id || milestone.status === 'approved')
+      milestones.every(
+        (milestone) => milestone.id === released.id || milestone.status === 'approved'
+      )
     ) {
       celebrateEscrow();
     }
@@ -610,6 +682,18 @@ export default function ProjectDetailsPage() {
     }
 
     const onChainId = project.project_id_onchain ?? 1;
+
+    const approveFootprint = await runPreflightInspection({
+      contractAddress: DEFAULT_ESCROW_CONTRACT_ID,
+      functionName: 'approve_milestone',
+      args: [
+        nativeToScVal(BigInt(onChainId), { type: 'u64' }),
+        nativeToScVal(Number(activeApproveModal.milestone_index), { type: 'u32' }),
+        xdr.ScVal.scvVoid(),
+      ],
+      description: `Approve milestone #${activeApproveModal.milestone_index + 1}`,
+    });
+    if (!approveFootprint) return;
 
     setTxState({
       isOpen: true,
@@ -655,7 +739,6 @@ export default function ProjectDetailsPage() {
     }
   };
 
-  
   // 3b. Self-Executing Timelock Action: Auto-Release Milestone after 7 days
   const handleAutoReleaseMilestone = async (milestone: Milestone) => {
     if (!address) {
@@ -664,6 +747,18 @@ export default function ProjectDetailsPage() {
     }
 
     const onChainId = project?.project_id_onchain ?? 1;
+
+    const autoReleaseFootprint = await runPreflightInspection({
+      contractAddress: DEFAULT_ESCROW_CONTRACT_ID,
+      functionName: 'auto_release_milestone',
+      args: [
+        nativeToScVal(BigInt(onChainId), { type: 'u64' }),
+        nativeToScVal(milestone.milestone_index, { type: 'u32' }),
+        xdr.ScVal.scvVoid(),
+      ],
+      description: `Auto-release milestone #${milestone.milestone_index + 1}`,
+    });
+    if (!autoReleaseFootprint) return;
 
     setTxState({
       isOpen: true,
@@ -700,7 +795,9 @@ export default function ProjectDetailsPage() {
         }),
       });
 
-      toast.success(`Milestone auto-released on-chain! ${milestone.amount} ${tokenSymbol} transferred.`);
+      toast.success(
+        `Milestone auto-released on-chain! ${milestone.amount} ${tokenSymbol} transferred.`
+      );
       await fetchProject();
     } catch (err: any) {
       setTxState((prev) => ({ ...prev, stage: 'error', error: err.message || String(err) }));
@@ -716,6 +813,14 @@ export default function ProjectDetailsPage() {
     }
 
     const onChainId = project.project_id_onchain ?? 1;
+
+    const disputeFootprint = await runPreflightInspection({
+      contractAddress: DEFAULT_ESCROW_CONTRACT_ID,
+      functionName: 'raise_dispute',
+      args: [Address.fromString(address).toScVal(), nativeToScVal(BigInt(onChainId), { type: 'u64' })],
+      description: 'Raise a dispute and freeze escrowed funds',
+    });
+    if (!disputeFootprint) return;
 
     setTxState({
       isOpen: true,
@@ -749,7 +854,9 @@ export default function ProjectDetailsPage() {
         }),
       });
 
-      toast.warning('Dispute raised! Project funds frozen in smart contract for arbiter arbitration.');
+      toast.warning(
+        'Dispute raised! Project funds frozen in smart contract for arbiter arbitration.'
+      );
       setActiveDisputeModal(false);
       await fetchProject();
     } catch (err: any) {
@@ -775,6 +882,19 @@ export default function ProjectDetailsPage() {
     }
 
     const onChainId = project.project_id_onchain ?? 1;
+
+    const resolveFootprint = await runPreflightInspection({
+      contractAddress: DEFAULT_ESCROW_CONTRACT_ID,
+      functionName: 'resolve_dispute',
+      args: [
+        nativeToScVal(BigInt(onChainId), { type: 'u64' }),
+        nativeToScVal(parseUnitsToStroops(String(cAmt)), { type: 'i128' }),
+        nativeToScVal(parseUnitsToStroops(String(fAmt)), { type: 'i128' }),
+        xdr.ScVal.scvVoid(),
+      ],
+      description: `Resolve dispute (${cAmt} to client / ${fAmt} to freelancer)`,
+    });
+    if (!resolveFootprint) return;
 
     setTxState({
       isOpen: true,
@@ -943,8 +1063,19 @@ export default function ProjectDetailsPage() {
             onClick={() => router.back()}
             className="flex items-center gap-2 text-sm text-slate-300 hover:text-white bg-slate-900/80 backdrop-blur-md px-4 py-2 rounded-xl border border-slate-800 transition-colors"
           >
-            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-4 h-4">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M10.5 19.5 3 12m0 0 7.5-7.5M3 12h18" />
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              fill="none"
+              viewBox="0 0 24 24"
+              strokeWidth={2}
+              stroke="currentColor"
+              className="w-4 h-4"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M10.5 19.5 3 12m0 0 7.5-7.5M3 12h18"
+              />
             </svg>
             Back to Projects
           </button>
@@ -973,10 +1104,10 @@ export default function ProjectDetailsPage() {
                 project.status === 'draft'
                   ? 'bg-amber-500/10 text-amber-400 border-amber-500/30'
                   : project.status === 'in_progress'
-                  ? 'bg-blue-500/10 text-blue-400 border-blue-500/30'
-                  : project.status === 'completed'
-                  ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
-                  : 'bg-red-500/10 text-red-400 border-red-500/30'
+                    ? 'bg-blue-500/10 text-blue-400 border-blue-500/30'
+                    : project.status === 'completed'
+                      ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                      : 'bg-red-500/10 text-red-400 border-red-500/30'
               }`}
             >
               {project.status.replace('_', ' ')}
@@ -1036,7 +1167,9 @@ export default function ProjectDetailsPage() {
 
             <div className="bg-slate-800/60 border border-slate-700/50 p-4 rounded-2xl flex items-center gap-6 min-w-[220px] justify-between">
               <div>
-                <span className="text-xs text-slate-400 font-medium block">Total Locked Escrow</span>
+                <span className="text-xs text-slate-400 font-medium block">
+                  Total Locked Escrow
+                </span>
                 <span className="text-2xl font-black text-indigo-400">
                   {project.budget} {tokenSymbol}
                 </span>
@@ -1045,8 +1178,12 @@ export default function ProjectDetailsPage() {
           </div>
 
           <div className="mt-6">
-            <h3 className="text-sm font-semibold text-slate-400 uppercase tracking-wider mb-2">Project Overview</h3>
-            <p className="text-slate-300 leading-relaxed whitespace-pre-wrap">{project.description}</p>
+            <h3 className="text-sm font-semibold text-slate-400 uppercase tracking-wider mb-2">
+              Project Overview
+            </h3>
+            <p className="text-slate-300 leading-relaxed whitespace-pre-wrap">
+              {project.description}
+            </p>
           </div>
 
           {/* Participant Wallets Strip */}
@@ -1100,7 +1237,8 @@ export default function ProjectDetailsPage() {
                   <span>🛡️</span> Escrow Not Yet Funded on Stellar
                 </h4>
                 <p className="text-xs text-indigo-300/80 mt-0.5">
-                  Deposit and lock total funds ({project.budget} {tokenSymbol}) directly into the Soroban smart contract to guarantee trustless settlement.
+                  Deposit and lock total funds ({project.budget} {tokenSymbol}) directly into the
+                  Soroban smart contract to guarantee trustless settlement.
                 </p>
               </div>
               <Button
@@ -1117,10 +1255,13 @@ export default function ProjectDetailsPage() {
             <div className="mt-6 p-5 rounded-2xl bg-red-950/50 border border-red-500/40 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div>
                 <h4 className="text-sm font-bold text-red-300 flex items-center gap-2">
-                  <span>🚨</span> Project Funds Frozen in Dispute Arbitration (2-of-3 Arbiter Threshold)
+                  <span>🚨</span> Project Funds Frozen in Dispute Arbitration (2-of-3 Arbiter
+                  Threshold)
                 </h4>
                 <p className="text-xs text-red-200/80 mt-1">
-                  Remaining escrow funds require consensus from approved arbiters. If arbiters remain inactive for 14 days, participants can claim a self-executing timeout refund.
+                  Remaining escrow funds require consensus from approved arbiters. If arbiters
+                  remain inactive for 14 days, participants can claim a self-executing timeout
+                  refund.
                 </p>
               </div>
 
@@ -1147,19 +1288,37 @@ export default function ProjectDetailsPage() {
           )}
 
           {/* Attached Files Section */}
-          {((project.attachments && project.attachments.length > 0) || (project.files && project.files.length > 0)) && (
+          {((project.attachments && project.attachments.length > 0) ||
+            (project.files && project.files.length > 0)) && (
             <div className="mt-6 pt-6 border-t border-slate-800">
               <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-3 flex items-center gap-2">
-                <svg className="w-4 h-4 text-indigo-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13" />
+                <svg
+                  className="w-4 h-4 text-indigo-400"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth="2"
+                    d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13"
+                  />
                 </svg>
                 Project Files & Attachments
               </h3>
               <div className="flex flex-wrap items-center gap-3">
                 {(project.files || project.attachments || []).map((file: any, fIdx: number) => {
-                  const fileUrl = typeof file === 'string' ? file : (file.file_url || file.url || file.file_name || file.name);
-                  const fileName = typeof file === 'string' ? file : (file.file_name || file.name || 'Attachment');
-                  const isImage = typeof fileUrl === 'string' && (fileUrl.match(/\.(jpg|jpeg|png|gif|webp|svg)$/i) || fileUrl.startsWith('data:image'));
+                  const fileUrl =
+                    typeof file === 'string'
+                      ? file
+                      : file.file_url || file.url || file.file_name || file.name;
+                  const fileName =
+                    typeof file === 'string' ? file : file.file_name || file.name || 'Attachment';
+                  const isImage =
+                    typeof fileUrl === 'string' &&
+                    (fileUrl.match(/\.(jpg|jpeg|png|gif|webp|svg)$/i) ||
+                      fileUrl.startsWith('data:image'));
 
                   if (isImage) {
                     return (
@@ -1169,7 +1328,11 @@ export default function ProjectDetailsPage() {
                         className="relative group/img cursor-pointer overflow-hidden rounded-xl border border-slate-800 hover:border-indigo-500 transition-all shadow-md bg-slate-900"
                       >
                         {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img src={fileUrl} alt={fileName} className="w-20 h-20 object-cover transform group-hover/img:scale-110 transition-transform duration-200" />
+                        <img
+                          src={fileUrl}
+                          alt={fileName}
+                          className="w-20 h-20 object-cover transform group-hover/img:scale-110 transition-transform duration-200"
+                        />
                         <div className="absolute inset-0 bg-black/40 opacity-0 group-hover/img:opacity-100 flex items-center justify-center text-white text-xs font-bold transition-opacity">
                           🔍 View
                         </div>
@@ -1247,24 +1410,30 @@ export default function ProjectDetailsPage() {
                 .map((m, idx) => (
                   <React.Fragment key={m.id || idx}>
                     {/* Drop indicator line above card when dragging over */}
-                    {editableMilestones && dragOverIndex === idx && draggedIndex !== null && draggedIndex !== idx && (
-                      <div
-                        className="absolute left-0 right-0 h-2 -top-1 pointer-events-none"
-                        style={{ zIndex: 50 }}
-                        aria-hidden="true"
-                      >
+                    {editableMilestones &&
+                      dragOverIndex === idx &&
+                      draggedIndex !== null &&
+                      draggedIndex !== idx && (
                         <div
-                          className="h-full w-full rounded-t-xl"
-                          style={{
-                            background: 'linear-gradient(90deg, transparent, #3b82f6, transparent)',
-                            boxShadow: '0 0 12px 2px #3b82f6, 0 0 24px 4px #3b82f640',
-                            opacity: reduceMotion ? 1 : 0.9,
-                            transform: reduceMotion ? 'none' : 'scaleY(1.5)',
-                            transition: reduceMotion ? 'none' : 'transform 120ms ease-out, opacity 120ms ease-out',
-                          }}
-                        />
-                      </div>
-                    )}
+                          className="absolute left-0 right-0 h-2 -top-1 pointer-events-none"
+                          style={{ zIndex: 50 }}
+                          aria-hidden="true"
+                        >
+                          <div
+                            className="h-full w-full rounded-t-xl"
+                            style={{
+                              background:
+                                'linear-gradient(90deg, transparent, #3b82f6, transparent)',
+                              boxShadow: '0 0 12px 2px #3b82f6, 0 0 24px 4px #3b82f640',
+                              opacity: reduceMotion ? 1 : 0.9,
+                              transform: reduceMotion ? 'none' : 'scaleY(1.5)',
+                              transition: reduceMotion
+                                ? 'none'
+                                : 'transform 120ms ease-out, opacity 120ms ease-out',
+                            }}
+                          />
+                        </div>
+                      )}
                     {/* Milestone card with drag-and-drop */}
                     <div
                       key={m.id || idx}
@@ -1280,194 +1449,231 @@ export default function ProjectDetailsPage() {
                           : ''
                       }`}
                       style={{
-                        transition: editableMilestones && !reduceMotion
-                          ? 'transform 150ms ease-out, box-shadow 150ms ease-out, border-color 150ms ease-out'
-                          : 'none',
-                        opacity: editableMilestones && draggedIndex !== null && draggedIndex !== idx && !reduceMotion ? 0.6 : 1,
+                        transition:
+                          editableMilestones && !reduceMotion
+                            ? 'transform 150ms ease-out, box-shadow 150ms ease-out, border-color 150ms ease-out'
+                            : 'none',
+                        opacity:
+                          editableMilestones &&
+                          draggedIndex !== null &&
+                          draggedIndex !== idx &&
+                          !reduceMotion
+                            ? 0.6
+                            : 1,
                       }}
                     >
-                    <div className="space-y-2 flex-1">
-                      <div className="flex items-center gap-3 flex-wrap">
-                        <span className="w-7 h-7 rounded-lg bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 text-xs font-bold flex items-center justify-center">
-                          #{idx + 1}
-                        </span>
-                        <h3 className="text-lg font-bold text-white">{m.title}</h3>
-
-                        <span
-                          className={`text-[11px] font-semibold px-2.5 py-0.5 rounded border uppercase tracking-wider ${
-                            m.status === 'approved'
-                              ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
-                              : m.status === 'submitted'
-                              ? 'bg-blue-500/10 text-blue-400 border-blue-500/20'
-                              : m.status === 'in_revision'
-                              ? 'bg-amber-500/10 text-amber-400 border-amber-500/20'
-                              : m.status === 'disputed'
-                              ? 'bg-red-500/10 text-red-400 border-red-500/20'
-                              : 'bg-slate-800 text-slate-400 border-slate-700'
-                          }`}
-                        >
-                          {m.status === 'in_revision' ? 'In Revision' : m.status}
-                        </span>
-
-                        {m.status === 'submitted' && (
-                          <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-500/10 text-indigo-300 border border-indigo-500/30 flex items-center gap-1">
-                            <span>⏳</span>
-                            <span>Review Period Active (7-Day Auto-Release)</span>
+                      <div className="space-y-2 flex-1">
+                        <div className="flex items-center gap-3 flex-wrap">
+                          <span className="w-7 h-7 rounded-lg bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 text-xs font-bold flex items-center justify-center">
+                            #{idx + 1}
                           </span>
-                        )}
+                          <h3 className="text-lg font-bold text-white">{m.title}</h3>
 
-                        {m.status === 'in_revision' && (
-                          <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/30 flex items-center gap-1">
-                            <span>🔄</span>
-                            <span>Revision In Progress (Timelock Paused)</span>
-                          </span>
-                        )}
-
-                        <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700">
-                          {m.revisions_remaining ?? m.revision_limit ?? 2} revisions remaining
-                        </span>
-                      </div>
-
-                      {m.description && <p className="text-sm text-slate-400 pl-10">{m.description}</p>}
-
-                      {m.deliverable_hash && (
-                        <div className="pl-10 pt-1 text-xs text-indigo-300 flex items-center gap-2 flex-wrap">
-                          <span className="text-slate-500 font-medium">Deliverable Hash:</span>
-                          <CryptoId
-                            value={m.deliverable_hash}
-                            prefix="🔒 "
-                            title={m.deliverable_hash}
-                            className="bg-slate-950 px-2.5 py-1 rounded-lg border border-slate-800 truncate max-w-sm"
-                          />
-                        </div>
-                      )}
-
-                      {m.deliverable_url && (
-                        <div className="pl-10 pt-1 flex flex-wrap items-center gap-2">
-                          <div className="text-xs text-indigo-400 flex items-center gap-2">
-                            <span className="text-slate-500 font-medium">Deliverable Link:</span>
-                            <a
-                              href={m.deliverable_url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="underline hover:text-indigo-300 truncate max-w-xs font-mono text-[11px]"
-                            >
-                              {m.deliverable_url}
-                            </a>
-                          </div>
-                          <GitDeliverableBadge url={m.deliverable_url} commitHash={m.deliverable_hash} />
-                        </div>
-                      )}
-
-                      {m.deliverable_notes && (
-                        <div className="pl-10 pt-1">
-                          <DeliverableChecksums notes={m.deliverable_notes} />
-                        </div>
-                      )}
-
-                      {m.revision_note && m.status === 'in_revision' && (
-                        <div className="pl-10 pt-2 text-xs text-amber-300/90 bg-amber-950/30 p-3 rounded-xl border border-amber-500/30">
-                          <strong className="text-amber-400 block mb-0.5 flex items-center gap-1">
-                            <span>📝</span> Revision Feedback:
-                          </strong>
-                          <span>{m.revision_note}</span>
-                        </div>
-                      )}
-
-                      <div className="flex flex-wrap gap-4 pl-10 pt-1 text-xs text-slate-500 font-medium">
-                        {m.deliverable_type && (
-                          <span>
-                            Deliverable: <strong className="text-slate-300">{m.deliverable_type}</strong>
-                          </span>
-                        )}
-                        {m.due_date && (
-                          <span>
-                            Due: <strong className="text-slate-300">{new Date(m.due_date).toLocaleDateString()}</strong>
-                          </span>
-                        )}
-                        {m.submitted_at && (
-                          <span>
-                            Submitted: <strong className="text-slate-300">{new Date(m.submitted_at).toLocaleDateString()}</strong>
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Right side: Amount & Action Buttons */}
-                    <div className="flex flex-row lg:flex-col items-center lg:items-end justify-between lg:justify-center border-t lg:border-t-0 lg:border-l border-slate-800 pt-4 lg:pt-0 lg:pl-6 gap-3 shrink-0">
-                      <div className="text-left lg:text-right">
-                        <span className="text-xs text-slate-500 font-medium block">Milestone Amount</span>
-                        <span className="text-xl font-bold text-indigo-400">
-                          {m.amount} {tokenSymbol}
-                        </span>
-                      </div>
-
-                      {/* On-Chain Action Controls */}
-                      <div className="flex items-center gap-2 flex-wrap justify-end">
-                        {/* Freelancer Submit / Resubmit Button */}
-                        {(m.status === 'pending' || m.status === 'in_revision') && (
-                          <Button
-                            onClick={() => setActiveDeliverableModal(m)}
-                            className="bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold px-4 py-2"
+                          <span
+                            className={`text-[11px] font-semibold px-2.5 py-0.5 rounded border uppercase tracking-wider ${
+                              m.status === 'approved'
+                                ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                                : m.status === 'submitted'
+                                  ? 'bg-blue-500/10 text-blue-400 border-blue-500/20'
+                                  : m.status === 'in_revision'
+                                    ? 'bg-amber-500/10 text-amber-400 border-amber-500/20'
+                                    : m.status === 'disputed'
+                                      ? 'bg-red-500/10 text-red-400 border-red-500/20'
+                                      : 'bg-slate-800 text-slate-400 border-slate-700'
+                            }`}
                           >
-                            {m.status === 'in_revision' ? 'Submit Revised Work 🚀' : 'Submit Work 🚀'}
-                          </Button>
-                        )}
+                            {m.status === 'in_revision' ? 'In Revision' : m.status}
+                          </span>
 
-                        {/* Client Review & Approval Controls */}
-                        {m.status === 'submitted' && (
-                          <div className="flex items-center gap-2 flex-wrap justify-end">
-                            <Button
-                              onClick={() => setActiveApproveModal(m)}
-                              className="bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold px-4 py-2 shadow-lg shadow-emerald-600/20"
-                            >
-                              Approve & Release 💰
-                            </Button>
-
-                            {(m.revisions_remaining ?? m.revision_limit ?? 2) > 0 ? (
-                              <Button
-                                onClick={() => setActiveRevisionModal(m)}
-                                variant="outline"
-                                className="border-amber-500/40 text-amber-400 hover:bg-amber-500/10 rounded-xl text-xs font-semibold px-3 py-2"
-                              >
-                                Request Revision 🔄
-                              </Button>
-                            ) : (
-                              <span className="text-[11px] text-slate-500 italic px-2">
-                                0 revisions left
-                              </span>
-                            )}
-
-                            {(() => {
-                              const isTimelockExpired = m.submitted_at
-                                ? Date.now() >= new Date(m.submitted_at).getTime() + 7 * 24 * 60 * 60 * 1000
-                                : m.auto_release_at
-                                ? Date.now() >= new Date(m.auto_release_at).getTime()
-                                : false;
-                              return isTimelockExpired ? (
-                                <Button
-                                  onClick={() => handleAutoReleaseMilestone(m)}
-                                  className="bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-semibold px-3 py-2 shadow-lg shadow-amber-600/20"
-                                  title="7-day review timelock expired: anyone can trigger self-executing release on-chain"
-                                >
-                                  ⚡ Claim Timelock Release
-                                </Button>
-                              ) : null;
-                            })()}
-                          </div>
-                        )}
-
-                        {m.status === 'approved' && (
-                          <div className="flex flex-wrap items-center justify-end gap-2">
-                            <span className="text-xs font-bold text-emerald-400 bg-emerald-500/10 px-3 py-1.5 rounded-xl border border-emerald-500/20 flex items-center gap-1.5">
-                              <span>✓</span> Released On-Chain
+                          {m.status === 'submitted' && (
+                            <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-500/10 text-indigo-300 border border-indigo-500/30 flex items-center gap-1">
+                              <span>⏳</span>
+                              <span>Review Period Active (7-Day Auto-Release)</span>
                             </span>
-                            <MilestoneCertificateButton project={project} milestone={m} txHash={project.tx_hash} />
+                          )}
+
+                          {m.status === 'in_revision' && (
+                            <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/30 flex items-center gap-1">
+                              <span>🔄</span>
+                              <span>Revision In Progress (Timelock Paused)</span>
+                            </span>
+                          )}
+
+                          <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700">
+                            {m.revisions_remaining ?? m.revision_limit ?? 2} revisions remaining
+                          </span>
+                        </div>
+
+                        {m.description && (
+                          <p className="text-sm text-slate-400 pl-10">{m.description}</p>
+                        )}
+
+                        {m.deliverable_hash && (
+                          <div className="pl-10 pt-1 text-xs text-indigo-300 flex items-center gap-2 flex-wrap">
+                            <span className="text-slate-500 font-medium">Deliverable Hash:</span>
+                            <CryptoId
+                              value={m.deliverable_hash}
+                              prefix="🔒 "
+                              title={m.deliverable_hash}
+                              className="bg-slate-950 px-2.5 py-1 rounded-lg border border-slate-800 truncate max-w-sm"
+                            />
                           </div>
                         )}
+
+                        {m.deliverable_url && (
+                          <div className="pl-10 pt-1 flex flex-wrap items-center gap-2">
+                            <div className="text-xs text-indigo-400 flex items-center gap-2">
+                              <span className="text-slate-500 font-medium">Deliverable Link:</span>
+                              {toSafeExternalUrl(m.deliverable_url) ? (
+                                <a
+                                  href={toSafeExternalUrl(m.deliverable_url) || '#'}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="underline hover:text-indigo-300 truncate max-w-xs font-mono text-[11px]"
+                                >
+                                  {m.deliverable_url}
+                                </a>
+                              ) : (
+                                <span className="text-red-400 text-[11px] font-semibold flex items-center gap-1">
+                                  <span aria-hidden="true">⚠️</span>
+                                  Invalid URL
+                                </span>
+                              )}
+                            </div>
+                            {toSafeExternalUrl(m.deliverable_url) && (
+                              <GitDeliverableBadge
+                                url={m.deliverable_url}
+                                commitHash={m.deliverable_hash}
+                              />
+                            )}
+                          </div>
+                        )}
+
+                        {m.deliverable_notes && (
+                          <div className="pl-10 pt-1">
+                            <DeliverableChecksums notes={m.deliverable_notes} />
+                          </div>
+                        )}
+
+                        {m.revision_note && m.status === 'in_revision' && (
+                          <div className="pl-10 pt-2 text-xs text-amber-300/90 bg-amber-950/30 p-3 rounded-xl border border-amber-500/30">
+                            <strong className="text-amber-400 block mb-0.5 flex items-center gap-1">
+                              <span>📝</span> Revision Feedback:
+                            </strong>
+                            <span>{m.revision_note}</span>
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap gap-4 pl-10 pt-1 text-xs text-slate-500 font-medium">
+                          {m.deliverable_type && (
+                            <span>
+                              Deliverable:{' '}
+                              <strong className="text-slate-300">{m.deliverable_type}</strong>
+                            </span>
+                          )}
+                          {m.due_date && (
+                            <span>
+                              Due:{' '}
+                              <strong className="text-slate-300">
+                                {new Date(m.due_date).toLocaleDateString()}
+                              </strong>
+                            </span>
+                          )}
+                          {m.submitted_at && (
+                            <span>
+                              Submitted:{' '}
+                              <strong className="text-slate-300">
+                                {new Date(m.submitted_at).toLocaleDateString()}
+                              </strong>
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Right side: Amount & Action Buttons */}
+                      <div className="flex flex-row lg:flex-col items-center lg:items-end justify-between lg:justify-center border-t lg:border-t-0 lg:border-l border-slate-800 pt-4 lg:pt-0 lg:pl-6 gap-3 shrink-0">
+                        <div className="text-left lg:text-right">
+                          <span className="text-xs text-slate-500 font-medium block">
+                            Milestone Amount
+                          </span>
+                          <span className="text-xl font-bold text-indigo-400">
+                            {m.amount} {tokenSymbol}
+                          </span>
+                        </div>
+
+                        {/* On-Chain Action Controls */}
+                        <div className="flex items-center gap-2 flex-wrap justify-end">
+                          {/* Freelancer Submit / Resubmit Button */}
+                          {(m.status === 'pending' || m.status === 'in_revision') && (
+                            <Button
+                              onClick={() => setActiveDeliverableModal(m)}
+                              className="bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold px-4 py-2"
+                            >
+                              {m.status === 'in_revision'
+                                ? 'Submit Revised Work 🚀'
+                                : 'Submit Work 🚀'}
+                            </Button>
+                          )}
+
+                          {/* Client Review & Approval Controls */}
+                          {m.status === 'submitted' && (
+                            <div className="flex items-center gap-2 flex-wrap justify-end">
+                              <Button
+                                onClick={() => setActiveApproveModal(m)}
+                                className="bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold px-4 py-2 shadow-lg shadow-emerald-600/20"
+                              >
+                                Approve & Release 💰
+                              </Button>
+
+                              {(m.revisions_remaining ?? m.revision_limit ?? 2) > 0 ? (
+                                <Button
+                                  onClick={() => setActiveRevisionModal(m)}
+                                  variant="outline"
+                                  className="border-amber-500/40 text-amber-400 hover:bg-amber-500/10 rounded-xl text-xs font-semibold px-3 py-2"
+                                >
+                                  Request Revision 🔄
+                                </Button>
+                              ) : (
+                                <span className="text-[11px] text-slate-500 italic px-2">
+                                  0 revisions left
+                                </span>
+                              )}
+
+                              {(() => {
+                                const isTimelockExpired = m.submitted_at
+                                  ? nowMs >=
+                                    new Date(m.submitted_at).getTime() + 7 * 24 * 60 * 60 * 1000
+                                  : m.auto_release_at
+                                    ? nowMs >= new Date(m.auto_release_at).getTime()
+                                    : false;
+                                return isTimelockExpired ? (
+                                  <Button
+                                    onClick={() => handleAutoReleaseMilestone(m)}
+                                    className="bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-semibold px-3 py-2 shadow-lg shadow-amber-600/20"
+                                    title="7-day review timelock expired: anyone can trigger self-executing release on-chain"
+                                  >
+                                    ⚡ Claim Timelock Release
+                                  </Button>
+                                ) : null;
+                              })()}
+                            </div>
+                          )}
+
+                          {m.status === 'approved' && (
+                            <div className="flex flex-wrap items-center justify-end gap-2">
+                              <span className="text-xs font-bold text-emerald-400 bg-emerald-500/10 px-3 py-1.5 rounded-xl border border-emerald-500/20 flex items-center gap-1.5">
+                                <span>✓</span> Released On-Chain
+                              </span>
+                              <MilestoneCertificateButton
+                                project={project}
+                                milestone={m}
+                                txHash={project.tx_hash}
+                              />
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </div>
-                  </div>
                   </React.Fragment>
                 ))}
             </div>
@@ -1485,7 +1691,9 @@ export default function ProjectDetailsPage() {
               </span>
               <h3 className="text-xl font-bold text-white mt-1">{activeDeliverableModal.title}</h3>
               <p className="text-xs text-slate-400 mt-1">
-                Submitting this deliverable invokes <code className="text-indigo-300">submit_milestone</code> on the Soroban smart contract, starting the 7-day client review timelock.
+                Submitting this deliverable invokes{' '}
+                <code className="text-indigo-300">submit_milestone</code> on the Soroban smart
+                contract, starting the 7-day client review timelock.
               </p>
             </div>
 
@@ -1497,7 +1705,9 @@ export default function ProjectDetailsPage() {
                     type="button"
                     onClick={async () => {
                       const h = await computeDeliverableHash(
-                        deliverableUrl || deliverableNotes || `milestone-${activeDeliverableModal.id}`
+                        deliverableUrl ||
+                          deliverableNotes ||
+                          `milestone-${activeDeliverableModal.id}`
                       );
                       setDeliverableHash(h);
                     }}
@@ -1528,7 +1738,9 @@ export default function ProjectDetailsPage() {
               </div>
 
               <div>
-                <label className="block text-slate-300 font-semibold mb-1.5">Submission Notes & Completion Summary</label>
+                <label className="block text-slate-300 font-semibold mb-1.5">
+                  Submission Notes & Completion Summary
+                </label>
                 <textarea
                   rows={3}
                   value={deliverableNotes}
@@ -1545,7 +1757,9 @@ export default function ProjectDetailsPage() {
                     onClick={() => setShowDeliverableDiff((v) => !v)}
                     className="text-[11px] text-indigo-400 hover:text-indigo-300 underline font-semibold"
                   >
-                    {showDeliverableDiff ? 'Hide revision diff' : 'Compare with previous submission'}
+                    {showDeliverableDiff
+                      ? 'Hide revision diff'
+                      : 'Compare with previous submission'}
                   </button>
                   {showDeliverableDiff && (
                     <div className="mt-2">
@@ -1602,10 +1816,14 @@ export default function ProjectDetailsPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
           <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 max-w-lg w-full space-y-5 shadow-2xl">
             <div>
-              <span className="text-xs font-bold uppercase tracking-wider text-emerald-400">Release Milestone Payment</span>
+              <span className="text-xs font-bold uppercase tracking-wider text-emerald-400">
+                Release Milestone Payment
+              </span>
               <h3 className="text-xl font-bold text-white mt-1">{activeApproveModal.title}</h3>
               <p className="text-xs text-slate-400 mt-1">
-                Approving this milestone will execute <code className="text-emerald-300">approve_milestone</code> on Stellar, immediately releasing locked tokens to the freelancer wallet.
+                Approving this milestone will execute{' '}
+                <code className="text-emerald-300">approve_milestone</code> on Stellar, immediately
+                releasing locked tokens to the freelancer wallet.
               </p>
             </div>
 
@@ -1655,16 +1873,21 @@ export default function ProjectDetailsPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
           <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 max-w-lg w-full space-y-5 shadow-2xl">
             <div>
-              <span className="text-xs font-bold uppercase tracking-wider text-indigo-400">Soroban Smart Contract Funding</span>
+              <span className="text-xs font-bold uppercase tracking-wider text-indigo-400">
+                Soroban Smart Contract Funding
+              </span>
               <h3 className="text-xl font-bold text-white mt-1">Lock Escrow Deposit</h3>
               <p className="text-xs text-slate-400 mt-1">
-                Deposit {project.budget} {tokenSymbol} into the TrustPay Soroban escrow contract on Stellar Testnet.
+                Deposit {project.budget} {tokenSymbol} into the TrustPay Soroban escrow contract on
+                Stellar Testnet.
               </p>
             </div>
 
             <div className="space-y-4 text-xs">
               <div>
-                <label className="block text-slate-300 font-semibold mb-1.5">Designated Freelancer Stellar Address (G...)</label>
+                <label className="block text-slate-300 font-semibold mb-1.5">
+                  Designated Freelancer Stellar Address (G...)
+                </label>
                 <input
                   type="text"
                   value={fundFreelancerAddress}
@@ -1685,7 +1908,9 @@ export default function ProjectDetailsPage() {
                 </div>
                 <div className="flex justify-between">
                   <span>Total Escrow Deposit:</span>
-                  <span className="font-bold text-white">{project.budget} {tokenSymbol}</span>
+                  <span className="font-bold text-white">
+                    {project.budget} {tokenSymbol}
+                  </span>
                 </div>
                 <div className="flex justify-between">
                   <span>Milestones Count:</span>
@@ -1718,16 +1943,21 @@ export default function ProjectDetailsPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
           <div className="bg-slate-900 border border-red-500/30 rounded-3xl p-6 sm:p-8 max-w-lg w-full space-y-5 shadow-2xl">
             <div>
-              <span className="text-xs font-bold uppercase tracking-wider text-red-400">Formal Arbitration Request</span>
+              <span className="text-xs font-bold uppercase tracking-wider text-red-400">
+                Formal Arbitration Request
+              </span>
               <h3 className="text-xl font-bold text-white mt-1">Initiate Dispute on Stellar</h3>
               <p className="text-xs text-slate-400 mt-1">
-                Calling <code className="text-red-300">raise_dispute</code> transitions the smart contract to Disputed, freezing unreleased funds until the arbiter rules.
+                Calling <code className="text-red-300">raise_dispute</code> transitions the smart
+                contract to Disputed, freezing unreleased funds until the arbiter rules.
               </p>
             </div>
 
             <div className="space-y-4 text-xs">
               <div>
-                <label className="block text-slate-300 font-semibold mb-1.5">Reason for Dispute</label>
+                <label className="block text-slate-300 font-semibold mb-1.5">
+                  Reason for Dispute
+                </label>
                 <textarea
                   rows={3}
                   value={disputeReason}
@@ -1763,31 +1993,42 @@ export default function ProjectDetailsPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
           <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 max-w-lg w-full space-y-5 shadow-2xl">
             <div>
-              <span className="text-xs font-bold uppercase tracking-wider text-amber-400">Arbiter Settlement Verdict</span>
+              <span className="text-xs font-bold uppercase tracking-wider text-amber-400">
+                Arbiter Settlement Verdict
+              </span>
               <h3 className="text-xl font-bold text-white mt-1">Resolve Escrow Allocation</h3>
               <p className="text-xs text-slate-400 mt-1">
-                Enter the settlement amounts. Total allocation cannot exceed the project budget ({project.budget} {tokenSymbol}).
+                Enter the settlement amounts. Total allocation cannot exceed the project budget (
+                {project.budget} {tokenSymbol}).
               </p>
             </div>
 
             <div className="space-y-4 text-xs">
               <div>
-                <label className="block text-slate-300 font-semibold mb-1.5">Client Refund Amount ({tokenSymbol})</label>
+                <label className="block text-slate-300 font-semibold mb-1.5">
+                  Client Refund Amount ({tokenSymbol})
+                </label>
                 <input
                   type="number"
                   value={resolveClientAmount}
-                  onChange={(e) => setResolveClientAmount(e.target.value === '' ? '' : Number(e.target.value))}
+                  onChange={(e) =>
+                    setResolveClientAmount(e.target.value === '' ? '' : Number(e.target.value))
+                  }
                   placeholder="Amount refunded to client"
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-slate-200 focus:outline-none focus:border-amber-500"
                 />
               </div>
 
               <div>
-                <label className="block text-slate-300 font-semibold mb-1.5">Freelancer Payout Amount ({tokenSymbol})</label>
+                <label className="block text-slate-300 font-semibold mb-1.5">
+                  Freelancer Payout Amount ({tokenSymbol})
+                </label>
                 <input
                   type="number"
                   value={resolveFreelancerAmount}
-                  onChange={(e) => setResolveFreelancerAmount(e.target.value === '' ? '' : Number(e.target.value))}
+                  onChange={(e) =>
+                    setResolveFreelancerAmount(e.target.value === '' ? '' : Number(e.target.value))
+                  }
                   placeholder="Amount paid to freelancer"
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-slate-200 focus:outline-none focus:border-amber-500"
                 />
@@ -1936,8 +2177,9 @@ export default function ProjectDetailsPage() {
       />
 
       <SorobanResourceInspectorModal
-        transaction={resourceInspectorTx}
-        onClose={() => setResourceInspectorTx(null)}
+        transaction={inspectorTransaction}
+        onClose={handleInspectorClose}
+        onProceed={handleInspectorProceed}
       />
 
       <TransactionSpeedUpModal
@@ -1952,7 +2194,10 @@ export default function ProjectDetailsPage() {
       {/* Project Review Modal (#312) */}
       <ProjectReviewModal
         isOpen={showReviewModal}
-        onClose={() => { setShowReviewModal(false); setReviewContext(null); }}
+        onClose={() => {
+          setShowReviewModal(false);
+          setReviewContext(null);
+        }}
         projectId={projectId}
         projectTitle={project?.title || ''}
         revieweeAddress={reviewContext?.revieweeAddress || ''}

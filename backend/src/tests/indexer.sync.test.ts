@@ -9,11 +9,12 @@ vi.mock('../config/supabase.js', async () => {
   const { fakeSupabase } = await import('./helpers/fakeSupabase.js');
   return { supabase: fakeSupabase };
 });
-vi.mock('../config/prisma.js', () => ({ prisma: { indexerState } }));
+vi.mock('../config/prisma.js', () => ({ prisma: { indexerState, $executeRaw: vi.fn().mockResolvedValue(1) } }));
 
 const { syncEventToDatabase, SorobanIndexerService } = await import('../services/indexer.service.js');
 const { realtimeService } = await import('../services/realtime.service.js');
 const { env } = await import('../config/env.js');
+const { DistributedLockManager } = await import('../shared/utils/distributedLock.js');
 
 const CONTRACT = 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
 let seq = 0;
@@ -142,7 +143,10 @@ describe('Indexer cursor (#351)', () => {
 
   /** In-memory RPC node holding `events`, with a configurable scan limit and retention window. */
   function createService(latest: number, events: any[] = [], { oldest = 1, scanLimit = 10_000 } = {}) {
-    const service = new SorobanIndexerService({ contractId: CONTRACT });
+    const service = new SorobanIndexerService({
+      contractId: CONTRACT,
+      lockManager: new DistributedLockManager({ redisClient: null, usePostgresFallback: false }),
+    });
     const toCursor = (ledger: number, index = 0) => `${(BigInt(ledger) << 32n) + BigInt(index)}-0`;
     const getEvents = vi.fn(async ({ startLedger, cursor, limit }: any) => {
       let from = startLedger;

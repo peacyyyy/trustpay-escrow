@@ -1,5 +1,7 @@
 import { Response } from 'express';
 import { supabase } from '../../config/supabase.js';
+import { milestoneRepository } from '../../shared/repositories/index.js';
+import { verifyOnChainMilestoneState } from '../../services/sorobanVerifier.service.js';
 import { logger } from '../../shared/utils/logger.js';
 import { sendServerError } from '../../shared/utils/errors.js';
 import {
@@ -9,7 +11,8 @@ import {
   validateMilestoneBudgetSum,
   validateMilestoneDependencies,
 } from '../../shared/utils/validators.js';
-import { buildProjectLink, createNotification } from '../notifications/notification.service.js';
+import { notificationQueue } from '../notifications/notificationQueue.service.js';
+import { buildProjectLink, dispatchNotification } from '../notifications/notification.service.js';
 import { AuthenticatedRequest } from '../../shared/middleware/auth.js';
 import {
   auditDenied,
@@ -381,7 +384,7 @@ export const updateMilestoneStatus = async (req: AuthenticatedRequest, res: Resp
       } catch (notifyErr) {
         logger.error('Error triggering milestone notification:', notifyErr);
       }
-    })();
+    });
 
     return res.json({ message: `Milestone ${id} status updated to ${status}`, milestone: milestoneWithProject });
   } catch (err: any) {
@@ -460,7 +463,7 @@ export const requestRevision = async (req: AuthenticatedRequest, res: Response):
 
     const freelancerAddress = participants.freelancerAddress;
     if (freelancerAddress) {
-      createNotification({
+      notificationQueue.enqueue('milestone-revision', () => dispatchNotification({
         recipient_address: freelancerAddress,
         sender_address: actor,
         project_id: milestone.project_id,
@@ -468,7 +471,7 @@ export const requestRevision = async (req: AuthenticatedRequest, res: Response):
         title: 'Revision Requested on Milestone 🔄',
         message: `A formal revision was requested for '${milestone.title}'. Revisions remaining: ${newRemaining}. Note: ${revision_note}`,
         link: buildProjectLink(milestone.project_id),
-      }).catch((notifyErr) => logger.error('Error sending revision notification:', notifyErr));
+      }));
     }
 
     return res.json({

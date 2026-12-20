@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { useRouter } from 'next/navigation';
 import { authFetch } from '@/lib/api';
 import { useUnsavedChangesWarning } from '@/hooks/useUnsavedChangesWarning';
+import { amountsEqualExact, sumAmountsExact, formatStroopsToUnits } from '@/lib/stroops';
 
 const getApiUrl = () => process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
 
@@ -59,9 +60,11 @@ export function useMilestonesForm(projectId: string, options: UseMilestonesFormO
   const [isDirty, setIsDirty] = useState(false);
   const unsavedWarning = useUnsavedChangesWarning({ isDirty });
   const totalBudget = options.totalBudget || 0;
-  
-  const [errors, setErrors] = useState<Array<Partial<Record<keyof MilestoneFormData, string>>>>([{}]);
-  
+
+  const [errors, setErrors] = useState<Array<Partial<Record<keyof MilestoneFormData, string>>>>([
+    {},
+  ]);
+
   const [milestones, setMilestones] = useState<MilestoneFormData[]>(
     options.initialMilestones && options.initialMilestones.length > 0
       ? options.initialMilestones
@@ -99,8 +102,9 @@ export function useMilestonesForm(projectId: string, options: UseMilestonesFormO
 
   const isBalanced = useMemo(() => {
     if (totalBudget <= 0) return true;
-    return Math.abs(totalAllocatedPercent - 100) <= 0.1;
-  }, [totalBudget, totalAllocatedPercent]);
+    // Use exact stroop arithmetic to eliminate IEEE-754 drift
+    return amountsEqualExact(String(totalBudget), String(totalAllocatedAmount));
+  }, [totalBudget, totalAllocatedAmount]);
 
   const handleMilestoneChange = (
     index: number,
@@ -220,13 +224,15 @@ export function useMilestonesForm(projectId: string, options: UseMilestonesFormO
       return true;
     } catch (error) {
       if (error instanceof z.ZodError) {
-        const newErrors: Array<Partial<Record<keyof MilestoneFormData, string>>> = milestones.map(() => ({}));
+        const newErrors: Array<Partial<Record<keyof MilestoneFormData, string>>> = milestones.map(
+          () => ({})
+        );
         const errorMessages: string[] = [];
-        
+
         error.issues.forEach((err) => {
           const index = err.path[0] as number;
           const field = err.path[1] as keyof MilestoneFormData;
-          
+
           if (typeof index === 'number' && field) {
             newErrors[index][field] = err.message;
             errorMessages.push(`Milestone ${index + 1}: ${err.message}`);
@@ -234,7 +240,7 @@ export function useMilestonesForm(projectId: string, options: UseMilestonesFormO
             errorMessages.push(err.message);
           }
         });
-        
+
         setErrors(newErrors);
         toast.error(`Validation failed:\n${errorMessages.join('\n')}`);
       }
@@ -244,7 +250,7 @@ export function useMilestonesForm(projectId: string, options: UseMilestonesFormO
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    
+
     if (!validateForm()) {
       return;
     }

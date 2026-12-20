@@ -2,8 +2,7 @@
 
 import React, { useState, useEffect, useId, useRef } from 'react';
 import { toast } from 'sonner';
-import { authFetch } from '@/lib/api';
-import { useWalletStore } from '@/store/walletStore';
+import { authFetch, createAuthenticatedEventSource } from '@/lib/api';
 import { CryptoId } from '@/components/ui/CryptoId';
 import { AccessibleModal } from '@/components/a11y/AccessibleModal';
 import { MessageReactionBar } from '@/components/MessageReactionBar';
@@ -70,53 +69,55 @@ export function ProjectChatModal({
 
     fetchMessages();
 
+    let cleanup: (() => void) | null = null;
+
     // Subscribe to real-time SSE stream for project messages and on-chain ledger events
-    let eventSource: EventSource | null = null;
-    try {
-      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
-      const token = useWalletStore.getState().token;
-      const queryToken = token ? `?token=${encodeURIComponent(token)}` : '';
-      const streamUrl = `${apiUrl}/api/projects/${projectId}/messages/stream${queryToken}`;
+    (async () => {
+      try {
+        const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
+        const streamUrl = `${apiUrl}/api/projects/${projectId}/messages/stream`;
 
-      eventSource = new EventSource(streamUrl, { withCredentials: true });
+        const { eventSource, cleanup: cleanupFn } = await createAuthenticatedEventSource(streamUrl);
+        cleanup = cleanupFn;
 
-      eventSource.addEventListener('message', (event) => {
-        try {
-          const newMsg: ChatMessage = JSON.parse(event.data);
-          setMessages((prev) => {
-            if (prev.some((m) => m.id === newMsg.id)) return prev;
-            return [...prev, newMsg];
-          });
-        } catch (err) {
-          console.error('Error parsing live message event:', err);
-        }
-      });
+        eventSource.addEventListener('message', (event) => {
+          try {
+            const newMsg: ChatMessage = JSON.parse(event.data);
+            setMessages((prev) => {
+              if (prev.some((m) => m.id === newMsg.id)) return prev;
+              return [...prev, newMsg];
+            });
+          } catch (err) {
+            console.error('Error parsing live message event:', err);
+          }
+        });
 
-      eventSource.addEventListener('onchain_event', (event) => {
-        try {
-          const payload = JSON.parse(event.data);
-          toast.info(`Smart Contract Event: ${payload.topic}`, {
-            description: `On-chain status updated: ${payload.status || 'processed'}`,
-          });
-        } catch (err) {
-          // ignore
-        }
-      });
+        eventSource.addEventListener('onchain_event', (event) => {
+          try {
+            const payload = JSON.parse(event.data);
+            toast.info(`Smart Contract Event: ${payload.topic}`, {
+              description: `On-chain status updated: ${payload.status || 'processed'}`,
+            });
+          } catch (err) {
+            // ignore
+          }
+        });
 
-      eventSource.onerror = () => {
-        // Automatic reconnection by browser EventSource
-      };
-    } catch (err) {
-      console.warn('Real-time project SSE stream failed to connect:', err);
-    }
+        eventSource.onerror = () => {
+          // Automatic reconnection by browser EventSource
+        };
+      } catch (err) {
+        console.warn('Real-time project SSE stream failed to connect:', err);
+      }
+    })();
 
     // Relaxed background polling every 30 seconds as fallback
     const interval = setInterval(fetchMessages, 30000);
 
     return () => {
       clearInterval(interval);
-      if (eventSource) {
-        eventSource.close();
+      if (cleanup) {
+        cleanup();
       }
     };
   }, [isOpen, projectId]);
@@ -178,7 +179,10 @@ export function ProjectChatModal({
       <div className="p-4 sm:p-5 border-b border-[#27272a] bg-[#1c1c20] flex items-center justify-between">
         <div className="space-y-1">
           <div className="flex items-center space-x-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" aria-hidden="true"></span>
+            <span
+              className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"
+              aria-hidden="true"
+            ></span>
             <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
               Direct Contract Chat
             </span>
@@ -217,23 +221,35 @@ export function ProjectChatModal({
         className="flex-1 p-4 sm:p-5 overflow-y-auto space-y-3.5 custom-scrollbar bg-[#18181b]"
       >
         {loading ? (
-          <div className="flex flex-col items-center justify-center h-full text-xs text-[#71717a] space-y-2" role="status">
-            <div className="w-6 h-6 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin" aria-hidden="true"></div>
+          <div
+            className="flex flex-col items-center justify-center h-full text-xs text-[#71717a] space-y-2"
+            role="status"
+          >
+            <div
+              className="w-6 h-6 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin"
+              aria-hidden="true"
+            ></div>
             <p>Loading messages...</p>
           </div>
         ) : messages.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full text-center p-6 bg-[#1c1c20]/40 rounded-xl border border-[#27272a]">
-            <span className="text-2xl mb-2" aria-hidden="true">💬</span>
+            <span className="text-2xl mb-2" aria-hidden="true">
+              💬
+            </span>
             <h4 className="text-sm font-bold text-white mb-1">Start the Conversation</h4>
             <p className="text-xs text-[#a1a1aa] max-w-xs leading-relaxed">
-              Use this chat to align on deliverables, review project requirements, and share updates.
+              Use this chat to align on deliverables, review project requirements, and share
+              updates.
             </p>
           </div>
         ) : (
           messages.map((msg) => {
             const isMe = msg.sender_address.toLowerCase() === senderAddress.toLowerCase();
             const timeStr = msg.created_at
-              ? new Date(msg.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+              ? new Date(msg.created_at).toLocaleTimeString([], {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })
               : '';
 
             return (
@@ -270,7 +286,10 @@ export function ProjectChatModal({
       </div>
 
       {/* Input Bar */}
-      <form onSubmit={handleSendMessage} className="p-3.5 sm:p-4 bg-[#1c1c20] border-t border-[#27272a] flex items-center space-x-2.5">
+      <form
+        onSubmit={handleSendMessage}
+        className="p-3.5 sm:p-4 bg-[#1c1c20] border-t border-[#27272a] flex items-center space-x-2.5"
+      >
         <input
           type="text"
           aria-label="Message"
@@ -288,7 +307,10 @@ export function ProjectChatModal({
         >
           {sending ? (
             <>
-              <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" aria-hidden="true" />
+              <span
+                className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"
+                aria-hidden="true"
+              />
               <span className="sr-only">Sending message</span>
             </>
           ) : (

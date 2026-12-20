@@ -44,3 +44,24 @@ it('fills missing dates and excludes other tokens and settlements outside the ra
   expect(rows).toHaveLength(7);
   expect(rows.map((row) => row.volume)).toEqual([0, 0, 0, 30, 0, 0, 0]);
 });
+
+it('switches tokens, updates empty-state message, and renders TVL and token distribution shares', () => {
+  render(<EscrowVolumeChart analytics={analytics} now={now} />);
+
+  // TVL & token distribution percentages: 3 USDC + 2 XLM + 0 EURC = 5 funded contracts
+  expect(screen.getByText('5 funded contracts with funds remaining')).toBeInTheDocument();
+  expect(screen.getByText('3 · 60%')).toBeInTheDocument();
+  expect(screen.getByText('2 · 40%')).toBeInTheDocument();
+  expect(screen.getByText('0 · 0%')).toBeInTheDocument();
+
+  // Switch token to EURC which has no settlements
+  fireEvent.change(screen.getByLabelText('Settlement token'), { target: { value: 'EURC' } });
+  expect(screen.getByText(/2026-10-25 to 2026-11-23 UTC · EURC/)).toBeInTheDocument();
+  expect(screen.getByText('No indexed settlements for this token in this range.')).toBeInTheDocument();
+
+  // Switch to XLM and select All range
+  fireEvent.change(screen.getByLabelText('Settlement token'), { target: { value: 'XLM' } });
+  fireEvent.click(screen.getByRole('button', { name: 'All' }));
+  expect(screen.getByRole('button', { name: 'All' })).toHaveAttribute('aria-pressed', 'true');
+  expect(screen.getByText(/2026-11-20 to 2026-11-23 UTC · XLM/)).toBeInTheDocument();
+});

@@ -1,4 +1,11 @@
-import { Account, Operation, TransactionBuilder, nativeToScVal, xdr, Address } from '@stellar/stellar-sdk';
+import {
+  Account,
+  Operation,
+  TransactionBuilder,
+  nativeToScVal,
+  xdr,
+  Address,
+} from '@stellar/stellar-sdk';
 import type { Project } from '@/types';
 import {
   DEFAULT_ESCROW_CONTRACT_ID,
@@ -8,6 +15,7 @@ import {
   type SorobanTxResult,
   type TxStage,
 } from '@/lib/soroban';
+import { sumAmountsExact, formatStroopsToUnits, amountsEqualExact } from '@/lib/stroops';
 
 export interface BulkPayoutMilestone {
   /** Stable selection key: `${projectId}:${milestoneIndex}`. */
@@ -107,22 +115,29 @@ export function calculateBulkPayoutTotals(
 ): BulkPayoutTotals {
   const token = options.token || milestones[0]?.token || 'USDC';
   const selected = milestones.filter((milestone) => milestone.token === token);
-  const payoutTotal = selected.reduce((sum, milestone) => sum + (Number(milestone.amount) || 0), 0);
+
+  // Use exact stroop arithmetic for payout total
+  const payoutTotalStroops = sumAmountsExact(selected.map((m) => String(m.amount || 0)));
+  const payoutTotal = Number(formatStroopsToUnits(payoutTotalStroops));
+
   const baseFee = Number.isFinite(options.baseFeeStroops)
     ? Math.max(100, Number(options.baseFeeStroops))
     : DEFAULT_SOROBAN_BASE_FEE;
   const networkFeeStroops = baseFee * Math.max(1, selected.length);
+
   const remainingBalance =
     options.balance === undefined || options.balance === null
       ? null
-      : Number((options.balance - payoutTotal).toFixed(7));
+      : Number(
+          formatStroopsToUnits(sumAmountsExact([String(options.balance), String(-payoutTotal)]))
+        );
 
   return {
     count: selected.length,
-    payoutTotal: Number(payoutTotal.toFixed(7)),
+    payoutTotal,
     token,
     networkFeeStroops,
-    networkFeeXlm: Number((networkFeeStroops / 10_000_000).toFixed(7)),
+    networkFeeXlm: Number(formatStroopsToUnits(BigInt(networkFeeStroops))),
     remainingBalance,
     exceedsBalance: remainingBalance !== null && remainingBalance < 0,
   };
@@ -166,7 +181,9 @@ export function buildBulkApproveTransaction(
   }
 
   const perOperationFee = BigInt(
-    Number.isFinite(options.baseFeeStroops) ? Math.max(100, Number(options.baseFeeStroops)) : DEFAULT_SOROBAN_BASE_FEE
+    Number.isFinite(options.baseFeeStroops)
+      ? Math.max(100, Number(options.baseFeeStroops))
+      : DEFAULT_SOROBAN_BASE_FEE
   );
 
   const builder = new TransactionBuilder(sourceAccount, {

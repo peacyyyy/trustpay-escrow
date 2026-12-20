@@ -9,6 +9,10 @@ import {
 import { nativeToScVal, xdr } from '@stellar/stellar-sdk';
 import { supabase } from '../config/supabase.js';
 
+vi.mock('../services/auditLog.service.js', () => ({
+  appendIndexedAuditEvent: vi.fn().mockResolvedValue(undefined),
+}));
+
 vi.mock('../config/supabase.js', () => {
   const queryBuilder: any = {
     select: vi.fn().mockReturnThis(),

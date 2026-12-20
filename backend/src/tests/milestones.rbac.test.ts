@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import request from 'supertest';
 import { fakeSupabase } from './helpers/fakeSupabase.js';
 import { ARBITER, CLIENT, FREELANCER, OUTSIDER, USERS, bearer } from './helpers/actors.js';
@@ -9,6 +9,9 @@ vi.mock('../config/supabase.js', async () => {
 });
 
 const { app } = await import('../app.js');
+const { notificationQueue } = await import('../modules/notifications/notificationQueue.service.js');
+
+afterEach(() => notificationQueue.drain());
 const { MILESTONE_TRANSITIONS } = await import('../modules/milestones/milestone.controller.js');
 
 const PROJECT_ID = 'proj-343';
@@ -46,7 +49,6 @@ function seed(milestone: Record<string, any> = {}) {
 
 const milestone = () => fakeSupabase.row('milestones', MILESTONE_ID)!;
 const notifications = () => fakeSupabase.table('notifications');
-const flush = () => new Promise((r) => setTimeout(r, 10));
 
 const setStatus = (as: string, body: Record<string, any>) =>
   request(app)
@@ -125,7 +127,7 @@ describe('PATCH /api/milestones/:id/status — role checks (#343)', () => {
     expect(milestone().status).toBe('approved');
     expect(milestone().auto_release_at).toBeNull();
 
-    await flush();
+    await notificationQueue.drain();
     const senders = notifications().map((n) => n.sender_address);
     expect(senders).toEqual(expect.arrayContaining([FREELANCER, CLIENT]));
     expect(senders).not.toContain(OUTSIDER);
@@ -201,7 +203,7 @@ describe('POST /api/milestones/:id/request-revision (#343)', () => {
     expect(res.status).toBe(200);
     expect(milestone()).toMatchObject({ status: 'in_revision', revisions_remaining: 1 });
 
-    await flush();
+    await notificationQueue.drain();
     expect(notifications().at(-1)).toMatchObject({ recipient_address: FREELANCER, sender_address: CLIENT });
   });
 

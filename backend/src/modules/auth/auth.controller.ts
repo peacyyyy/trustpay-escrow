@@ -7,6 +7,7 @@ import { supabase } from '../../config/supabase.js';
 import { logger } from '../../shared/utils/logger.js';
 import { AuthenticatedRequest } from '../../shared/middleware/auth.js';
 import { CHALLENGE_TTL_SECONDS, recordIssuedChallenge, transitionChallenge } from './challengeStore.js';
+import { issueSseTicket } from './sseTicketStore.js';
 
 /** Transaction hash of a challenge: identical for the issued XDR and the client-signed XDR. */
 function challengeDigest(tx: { hash(): Uint8Array }): string {

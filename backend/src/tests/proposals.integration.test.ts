@@ -1,7 +1,7 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import request from 'supertest';
 import { fakeSupabase } from './helpers/fakeSupabase.js';
-import { createPersonas, flushAsync, seedBaseTables } from './helpers/testHarness.js';
+import { createPersonas, seedBaseTables } from './helpers/testHarness.js';
 
 vi.mock('../config/supabase.js', async () => {
   const { fakeSupabase } = await import('./helpers/fakeSupabase.js');
@@ -9,6 +9,9 @@ vi.mock('../config/supabase.js', async () => {
 });
 
 const { app } = await import('../app.js');
+const { notificationQueue } = await import('../modules/notifications/notificationQueue.service.js');
+
+afterEach(() => notificationQueue.drain());
 
 describe('Proposals & Counter-Offer Negotiation HTTP Integration Suite (#365)', () => {
   const personas = createPersonas();
@@ -131,7 +134,7 @@ describe('Proposals & Counter-Offer Negotiation HTTP Integration Suite (#365)', 
     expect(byFreelancer.status).toBe(200);
     expect(byFreelancer.body.proposals).toHaveLength(1);
 
-    await flushAsync();
+    await notificationQueue.drain();
     const types = fakeSupabase.table('notifications').map((n) => n.type);
     expect(types).toEqual(expect.arrayContaining(['counter_offer_received', 'counter_offer_accepted']));
   });

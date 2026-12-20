@@ -9,7 +9,8 @@ import {
   updateProposalStatusSchema,
   validateMilestoneBudgetSum,
 } from '../../shared/utils/validators.js';
-import { buildProjectLink, createNotification } from '../notifications/notification.service.js';
+import { notificationQueue } from '../notifications/notificationQueue.service.js';
+import { buildProjectLink, dispatchNotification, createNotification } from '../notifications/notification.service.js';
 import { AuthenticatedRequest } from '../../shared/middleware/auth.js';
 import { auditDenied, sameAddress } from '../../shared/utils/projectAccess.js';
 import { normalizeStellarAddress } from '../../shared/utils/validators.js';
@@ -59,33 +60,30 @@ export const createProposal = async (req: Request, res: Response): Promise<any> 
 
     logger.info(`Proposal ${proposal.id} created successfully for project ${project_id}`);
 
-    (async () => {
-      try {
-        const { data: project } = await supabase
-          .from('projects')
-          .select('title, client_id, users(stellar_address)')
-          .eq('id', project_id)
-          .single();
+    notificationQueue.enqueue('proposal-received', async () => {
+      const { data: project, error } = await supabase
+        .from('projects')
+        .select('title, client_id, users(stellar_address)')
+        .eq('id', project_id)
+        .single();
+      if (error) throw error;
 
-        const clientAddress = (project as any)?.users?.stellar_address;
-        const projectTitle = project?.title || 'your project';
+      const clientAddress = (project as any)?.users?.stellar_address;
+      const projectTitle = project?.title || 'your project';
 
-        if (clientAddress) {
-          const shortFreelancer = `${freelancer_address.substring(0, 6)}...${freelancer_address.substring(freelancer_address.length - 4)}`;
-          await createNotification({
-            recipient_address: clientAddress,
-            sender_address: freelancer_address,
-            project_id: project_id,
-            type: 'proposal_received',
-            title: 'New Proposal Received',
-            message: `Freelancer ${shortFreelancer} submitted a proposal for '${projectTitle}'.`,
-            link: buildProjectLink(project_id),
-          });
-        }
-      } catch (notifyErr) {
-        logger.error('Failed to send proposal notification:', notifyErr);
+      if (clientAddress) {
+        const shortFreelancer = `${freelancer_address.substring(0, 6)}...${freelancer_address.substring(freelancer_address.length - 4)}`;
+        await dispatchNotification({
+          recipient_address: clientAddress,
+          sender_address: freelancer_address,
+          project_id: project_id,
+          type: 'proposal_received',
+          title: 'New Proposal Received',
+          message: `Freelancer ${shortFreelancer} submitted a proposal for '${projectTitle}'.`,
+          link: buildProjectLink(project_id),
+        });
       }
-    })();
+    });
 
     return res.status(201).json({ proposal });
   } catch (err: any) {
@@ -225,31 +223,28 @@ export const updateProposalStatus = async (req: Request, res: Response): Promise
     logger.info(`Proposal ${id} status updated to ${status}`);
 
     if (updated?.freelancer_address && updated?.project_id) {
-      (async () => {
-        try {
-          const { data: project } = await supabase
-            .from('projects')
-            .select('title')
-            .eq('id', updated.project_id)
-            .single();
+      notificationQueue.enqueue('proposal-status', async () => {
+        const { data: project, error } = await supabase
+          .from('projects')
+          .select('title')
+          .eq('id', updated.project_id)
+          .single();
+        if (error) throw error;
 
-          const projectTitle = project?.title || 'the project';
-          const isAccepted = status === 'accepted';
+        const projectTitle = project?.title || 'the project';
+        const isAccepted = status === 'accepted';
 
-          await createNotification({
-            recipient_address: updated.freelancer_address,
-            project_id: updated.project_id,
-            type: isAccepted ? 'proposal_accepted' : 'proposal_denied',
-            title: isAccepted ? 'Proposal Accepted! 🎉' : 'Proposal Status Update',
-            message: isAccepted
-              ? `Your proposal for '${projectTitle}' was accepted! You are now assigned to this project.`
-              : `Your proposal for '${projectTitle}' was not selected.`,
-            link: buildProjectLink(updated.project_id),
-          });
-        } catch (notifyErr) {
-          logger.error('Failed to send proposal update notification:', notifyErr);
-        }
-      })();
+        await dispatchNotification({
+          recipient_address: updated.freelancer_address,
+          project_id: updated.project_id,
+          type: isAccepted ? 'proposal_accepted' : 'proposal_denied',
+          title: isAccepted ? 'Proposal Accepted! 🎉' : 'Proposal Status Update',
+          message: isAccepted
+            ? `Your proposal for '${projectTitle}' was accepted! You are now assigned to this project.`
+            : `Your proposal for '${projectTitle}' was not selected.`,
+          link: buildProjectLink(updated.project_id),
+        });
+      });
     }
 
     return res.json({ proposal: updated });

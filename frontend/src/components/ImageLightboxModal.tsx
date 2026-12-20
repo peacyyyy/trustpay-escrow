@@ -3,6 +3,7 @@
 import React, { useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useFocusTrap } from '@/hooks/useFocusTrap';
+import { toSafeExternalUrl } from '@/lib/validators';
 import { AnnotatedEvidence, EvidenceAnnotationCanvas } from './EvidenceAnnotationCanvas';
 
 export interface ImageLightboxModalProps {
@@ -36,7 +37,15 @@ export function ImageLightboxModal({
 
   if (!imageUrl) return null;
 
-  const isPdfFile = isPdf || imageUrl.toLowerCase().endsWith('.pdf');
+  // Validate URL for safety (allow blob for local previews)
+  const safeImageUrl = toSafeExternalUrl(imageUrl, { allowBlob: true });
+  if (!safeImageUrl) {
+    // Unsafe URL - close the modal and don't render it
+    onClose();
+    return null;
+  }
+
+  const isPdfFile = isPdf || safeImageUrl.toLowerCase().endsWith('.pdf');
 
   const handleZoomIn = () => setZoomLevel((prev) => Math.min(prev + 0.25, 3.5));
   const handleZoomOut = () => setZoomLevel((prev) => Math.max(prev - 0.25, 0.5));
@@ -121,7 +130,7 @@ export function ImageLightboxModal({
         {annotating && onAnnotatedExport && !isPdfFile ? (
           <div className="w-full max-w-5xl">
             <EvidenceAnnotationCanvas
-              imageSrc={imageUrl}
+              imageSrc={safeImageUrl}
               fileName={imageAlt}
               onExport={(result) => {
                 onAnnotatedExport(result);
@@ -135,16 +144,12 @@ export function ImageLightboxModal({
             style={{ transform: `scale(${zoomLevel})` }}
             className="w-full max-w-4xl h-[75vh] bg-[#18181b] rounded-2xl border border-[#333338] shadow-2xl overflow-hidden transition-transform duration-200"
           >
-            <iframe
-              src={imageUrl}
-              title={imageAlt}
-              className="w-full h-full border-0"
-            />
+            <iframe src={safeImageUrl} title={imageAlt} className="w-full h-full border-0" />
           </div>
         ) : (
           // eslint-disable-next-line @next/next/no-img-element
           <img
-            src={imageUrl}
+            src={safeImageUrl}
             alt={imageAlt}
             style={{ transform: `scale(${zoomLevel})` }}
             className="max-h-[78vh] max-w-[90vw] object-contain rounded-2xl shadow-2xl transition-transform duration-200 ease-out border border-[#333338] select-none"

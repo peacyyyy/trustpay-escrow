@@ -17,6 +17,7 @@ import { signWithWallet, SupportedWalletId, getWalletAdapter } from '@/lib/walle
 import { useWalletStore } from '@/store/walletStore';
 import { SUPPORTED_TOKENS } from '@/config/tokens';
 import { parseFeeStats, type HorizonFeeStats, type NetworkFees } from '@/lib/fee-estimator';
+import { parseUnitsToStroops } from '@/lib/stroops';
 
 export const SOROBAN_RPC_URL =
   process.env.NEXT_PUBLIC_SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org';
@@ -29,11 +30,13 @@ export const HORIZON_URL =
 
 // Default Escrow contract address on Stellar Testnet
 export const DEFAULT_ESCROW_CONTRACT_ID =
-  process.env.NEXT_PUBLIC_ESCROW_CONTRACT_ID || 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
+  process.env.NEXT_PUBLIC_ESCROW_CONTRACT_ID ||
+  'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
 
 // Default designated Arbiter public key
 export const DEFAULT_ARBITER_ADDRESS =
-  process.env.NEXT_PUBLIC_DEFAULT_ARBITER_ADDRESS || 'GDFLMVB4TWEBF3EXD66IYLCZE2G75JWZ5ICPKBWPEW7EE5CCLJQGFHAX';
+  process.env.NEXT_PUBLIC_DEFAULT_ARBITER_ADDRESS ||
+  'GDFLMVB4TWEBF3EXD66IYLCZE2G75JWZ5ICPKBWPEW7EE5CCLJQGFHAX';
 
 /**
  * Returns a configured instance of Soroban RPC Server
@@ -65,8 +68,20 @@ export function parseAmmReserves(value: unknown, reserveDecimals = 7): AmmPoolRe
     rawQuote = value[1];
   } else if (value && typeof value === 'object') {
     const record = value as Record<string, unknown>;
-    rawBase = record.reserveBase ?? record.reserve_base ?? record.reserveA ?? record.reserve_a ?? record.base ?? record[0];
-    rawQuote = record.reserveQuote ?? record.reserve_quote ?? record.reserveB ?? record.reserve_b ?? record.quote ?? record[1];
+    rawBase =
+      record.reserveBase ??
+      record.reserve_base ??
+      record.reserveA ??
+      record.reserve_a ??
+      record.base ??
+      record[0];
+    rawQuote =
+      record.reserveQuote ??
+      record.reserve_quote ??
+      record.reserveB ??
+      record.reserve_b ??
+      record.quote ??
+      record[1];
   }
 
   const reserveBase = readReserveAmount(rawBase) / scale;
@@ -126,7 +141,10 @@ export async function fetchAmmPoolReserves(options: {
 /**
  * Returns a Stellar.Expert explorer link for a transaction hash or contract address
  */
-export function getStellarExplorerUrl(id: string, type: 'tx' | 'contract' | 'account' = 'tx'): string {
+export function getStellarExplorerUrl(
+  id: string,
+  type: 'tx' | 'contract' | 'account' = 'tx'
+): string {
   const isTestnet = STELLAR_NETWORK_PASSPHRASE === Networks.TESTNET;
   const networkSegment = isTestnet ? 'testnet' : 'public';
   return `https://stellar.expert/explorer/${networkSegment}/${type}/${id}`;
@@ -142,7 +160,9 @@ export async function ensureAccountExists(accountAddress: string): Promise<void>
   } catch (err: any) {
     if (STELLAR_NETWORK_PASSPHRASE === Networks.TESTNET) {
       try {
-        const res = await fetch(`https://friendbot.stellar.org?addr=${encodeURIComponent(accountAddress)}`);
+        const res = await fetch(
+          `https://friendbot.stellar.org?addr=${encodeURIComponent(accountAddress)}`
+        );
         if (res.ok) {
           // Allow ledger to propagate Friendbot funding
           await new Promise((resolve) => setTimeout(resolve, 2500));
@@ -159,7 +179,14 @@ export async function ensureAccountExists(accountAddress: string): Promise<void>
   }
 }
 
-export type TxStage = 'preparing' | 'simulating' | 'signing' | 'submitting' | 'polling' | 'success' | 'error';
+export type TxStage =
+  | 'preparing'
+  | 'simulating'
+  | 'signing'
+  | 'submitting'
+  | 'polling'
+  | 'success'
+  | 'error';
 export type TxStatusCallback = (stage: TxStage, message: string) => void;
 
 export interface SorobanTxResult {
@@ -179,7 +206,8 @@ let selectedBaseFee: number | null = null;
  * built by `invokeSorobanMethod`. Pass `null` to go back to the default (#256).
  */
 export function setSorobanBaseFee(stroops: number | null): void {
-  selectedBaseFee = stroops !== null && Number.isFinite(stroops) && stroops >= 100 ? Math.ceil(stroops) : null;
+  selectedBaseFee =
+    stroops !== null && Number.isFinite(stroops) && stroops >= 100 ? Math.ceil(stroops) : null;
 }
 
 export function getSorobanBaseFee(): number | null {
@@ -188,7 +216,9 @@ export function getSorobanBaseFee(): number | null {
 
 /** Fetches current fee statistics (last 5 ledgers) from Horizon (#256). */
 export async function fetchHorizonFeeStats(horizonUrl: string = HORIZON_URL): Promise<NetworkFees> {
-  const response = await fetch(`${horizonUrl.replace(/\/+$/, '')}/fee_stats`, { cache: 'no-store' });
+  const response = await fetch(`${horizonUrl.replace(/\/+$/, '')}/fee_stats`, {
+    cache: 'no-store',
+  });
   if (!response.ok) throw new Error(`Horizon fee_stats responded with ${response.status}`);
   return parseFeeStats((await response.json()) as HorizonFeeStats);
 }
@@ -224,12 +254,20 @@ export async function invokeSorobanMethod(options: {
   // 1. Verify wallet is ready
   if (activeWalletType === 'freighter') {
     if (!(await isConnected())) {
-      throw new Error('Freighter wallet extension is not detected. Please install and unlock Freighter.');
+      throw new Error(
+        'Freighter wallet extension is not detected. Please install and unlock Freighter.'
+      );
     }
-  } else if (activeWalletType !== 'albedo' && activeWalletType !== 'lobstr' && activeWalletType !== 'manual') {
+  } else if (
+    activeWalletType !== 'albedo' &&
+    activeWalletType !== 'lobstr' &&
+    activeWalletType !== 'manual'
+  ) {
     const installed = await adapter.isInstalled();
     if (!installed) {
-      throw new Error(`${adapter.name} extension is not detected. Please install or select another wallet.`);
+      throw new Error(
+        `${adapter.name} extension is not detected. Please install or select another wallet.`
+      );
     }
   }
 
@@ -293,7 +331,10 @@ export async function invokeSorobanMethod(options: {
   }
 
   const txHash = sendRes.hash;
-  onStatusUpdate?.('polling', `Transaction submitted (tx: ${txHash.slice(0, 8)}...). Awaiting confirmation...`);
+  onStatusUpdate?.(
+    'polling',
+    `Transaction submitted (tx: ${txHash.slice(0, 8)}...). Awaiting confirmation...`
+  );
 
   // 7. Poll for ledger finality
   let attempts = 0;
@@ -326,7 +367,9 @@ export async function invokeSorobanMethod(options: {
     attempts++;
   }
 
-  throw new Error(`Transaction timed out while awaiting ledger inclusion (tx: ${txHash}). Please verify on Stellar.Expert.`);
+  throw new Error(
+    `Transaction timed out while awaiting ledger inclusion (tx: ${txHash}). Please verify on Stellar.Expert.`
+  );
 }
 
 export interface SorobanBatchCall {
@@ -355,10 +398,14 @@ export async function invokeSorobanBatch(options: {
     throw new Error('Batch invocation requires at least one contract call.');
   }
   if (!(await isConnected())) {
-    throw new Error('Freighter wallet extension is not detected. Please install and unlock Freighter.');
+    throw new Error(
+      'Freighter wallet extension is not detected. Please install and unlock Freighter.'
+    );
   }
 
-  const perOperationFee = BigInt(options.baseFee ?? getSorobanBaseFee() ?? DEFAULT_SOROBAN_BASE_FEE);
+  const perOperationFee = BigInt(
+    options.baseFee ?? getSorobanBaseFee() ?? DEFAULT_SOROBAN_BASE_FEE
+  );
 
   onStatusUpdate?.('preparing', 'Validating wallet connection and account status...');
   await ensureAccountExists(callerAddress);
@@ -440,7 +487,10 @@ export async function invokeSorobanBatch(options: {
   }
 
   const txHash = sendRes.hash;
-  onStatusUpdate?.('polling', `Transaction submitted (tx: ${txHash.slice(0, 8)}...). Awaiting confirmation...`);
+  onStatusUpdate?.(
+    'polling',
+    `Transaction submitted (tx: ${txHash.slice(0, 8)}...). Awaiting confirmation...`
+  );
 
   let attempts = 0;
   const maxAttempts = 35;
@@ -468,7 +518,9 @@ export async function invokeSorobanBatch(options: {
     attempts++;
   }
 
-  throw new Error(`Transaction timed out while awaiting ledger inclusion (tx: ${txHash}). Please verify on Stellar.Expert.`);
+  throw new Error(
+    `Transaction timed out while awaiting ledger inclusion (tx: ${txHash}). Please verify on Stellar.Expert.`
+  );
 }
 
 /**
@@ -513,7 +565,7 @@ export function buildCreateProjectArgs(params: CreateProjectArgsParams): xdr.ScV
 
   // Build Soroban ScVal vector of milestone amounts (scaled to 7 decimals / 10^7 stroops)
   const milestoneScVals = milestoneAmounts.map((amt) =>
-    nativeToScVal(BigInt(Math.round(amt * AMOUNT_SCALE)), { type: 'i128' })
+    nativeToScVal(parseUnitsToStroops(String(amt)), { type: 'i128' })
   );
 
   const freelancerScVal = freelancerAddress
@@ -638,13 +690,8 @@ export async function assignFreelancerOnChain(params: {
   contractAddress?: string;
   onStatusUpdate?: TxStatusCallback;
 }): Promise<SorobanTxResult> {
-  const {
-    clientAddress,
-    projectIdOnChain,
-    freelancerAddress,
-    contractAddress,
-    onStatusUpdate,
-  } = params;
+  const { clientAddress, projectIdOnChain, freelancerAddress, contractAddress, onStatusUpdate } =
+    params;
 
   const args: xdr.ScVal[] = [
     nativeToScVal(BigInt(projectIdOnChain), { type: 'u64' }),
@@ -671,9 +718,7 @@ export async function cancelUnassignedProjectOnChain(params: {
 }): Promise<SorobanTxResult> {
   const { clientAddress, projectIdOnChain, contractAddress, onStatusUpdate } = params;
 
-  const args: xdr.ScVal[] = [
-    nativeToScVal(BigInt(projectIdOnChain), { type: 'u64' }),
-  ];
+  const args: xdr.ScVal[] = [nativeToScVal(BigInt(projectIdOnChain), { type: 'u64' })];
 
   return invokeSorobanMethod({
     callerAddress: clientAddress,
@@ -695,7 +740,14 @@ export async function submitMilestoneOnChain(params: {
   contractAddress?: string;
   onStatusUpdate?: TxStatusCallback;
 }): Promise<SorobanTxResult> {
-  const { freelancerAddress, projectIdOnChain, milestoneIndex, deliverableHash, contractAddress, onStatusUpdate } = params;
+  const {
+    freelancerAddress,
+    projectIdOnChain,
+    milestoneIndex,
+    deliverableHash,
+    contractAddress,
+    onStatusUpdate,
+  } = params;
 
   const args: xdr.ScVal[] = [
     nativeToScVal(BigInt(projectIdOnChain), { type: 'u64' }),
@@ -722,7 +774,8 @@ export async function requestRevisionOnChain(params: {
   contractAddress?: string;
   onStatusUpdate?: TxStatusCallback;
 }): Promise<SorobanTxResult> {
-  const { clientAddress, projectIdOnChain, milestoneIndex, contractAddress, onStatusUpdate } = params;
+  const { clientAddress, projectIdOnChain, milestoneIndex, contractAddress, onStatusUpdate } =
+    params;
 
   const args: xdr.ScVal[] = [
     nativeToScVal(BigInt(projectIdOnChain), { type: 'u64' }),
@@ -749,8 +802,14 @@ export async function approveMilestoneOnChain(params: {
   contractAddress?: string;
   onStatusUpdate?: TxStatusCallback;
 }): Promise<SorobanTxResult> {
-  const { clientAddress, projectIdOnChain, milestoneIndex, platformAddress, contractAddress, onStatusUpdate } =
-    params;
+  const {
+    clientAddress,
+    projectIdOnChain,
+    milestoneIndex,
+    platformAddress,
+    contractAddress,
+    onStatusUpdate,
+  } = params;
 
   const platformScVal = platformAddress
     ? Address.fromString(platformAddress).toScVal()
@@ -824,8 +883,8 @@ export async function resolveDisputeOnChain(params: {
 
   const args: xdr.ScVal[] = [
     nativeToScVal(BigInt(projectIdOnChain), { type: 'u64' }),
-    nativeToScVal(BigInt(Math.round(clientAmount * 10_000_000)), { type: 'i128' }),
-    nativeToScVal(BigInt(Math.round(freelancerAmount * 10_000_000)), { type: 'i128' }),
+    nativeToScVal(parseUnitsToStroops(String(clientAmount)), { type: 'i128' }),
+    nativeToScVal(parseUnitsToStroops(String(freelancerAmount)), { type: 'i128' }),
     platformScVal,
   ];
 
@@ -870,8 +929,8 @@ export async function resolveDisputeMultisigOnChain(params: {
     nativeToScVal(BigInt(projectIdOnChain), { type: 'u64' }),
     Address.fromString(arbiter1Address).toScVal(),
     Address.fromString(arbiter2Address).toScVal(),
-    nativeToScVal(BigInt(Math.round(clientAmount * 10_000_000)), { type: 'i128' }),
-    nativeToScVal(BigInt(Math.round(freelancerAmount * 10_000_000)), { type: 'i128' }),
+    nativeToScVal(parseUnitsToStroops(String(clientAmount)), { type: 'i128' }),
+    nativeToScVal(parseUnitsToStroops(String(freelancerAmount)), { type: 'i128' }),
     platformScVal,
   ];
 
@@ -913,8 +972,8 @@ export async function submitDisputeRulingOnChain(params: {
   const args: xdr.ScVal[] = [
     Address.fromString(arbiterAddress).toScVal(),
     nativeToScVal(BigInt(projectIdOnChain), { type: 'u64' }),
-    nativeToScVal(BigInt(Math.round(clientAmount * 10_000_000)), { type: 'i128' }),
-    nativeToScVal(BigInt(Math.round(freelancerAmount * 10_000_000)), { type: 'i128' }),
+    nativeToScVal(parseUnitsToStroops(String(clientAmount)), { type: 'i128' }),
+    nativeToScVal(parseUnitsToStroops(String(freelancerAmount)), { type: 'i128' }),
     platformScVal,
   ];
 
@@ -1031,8 +1090,8 @@ export async function mutualCancelOnChain(params: {
   const args: xdr.ScVal[] = [
     Address.fromString(callerAddress).toScVal(),
     nativeToScVal(BigInt(projectIdOnChain), { type: 'u64' }),
-    nativeToScVal(BigInt(Math.round(clientRefundAmount * 10_000_000)), { type: 'i128' }),
-    nativeToScVal(BigInt(Math.round(freelancerCompensation * 10_000_000)), { type: 'i128' }),
+    nativeToScVal(parseUnitsToStroops(String(clientRefundAmount)), { type: 'i128' }),
+    nativeToScVal(parseUnitsToStroops(String(freelancerCompensation)), { type: 'i128' }),
   ];
 
   return invokeSorobanMethod({
@@ -1120,7 +1179,10 @@ export interface NetworkFeeStats {
   };
 }
 
-export function calculateFeeTiers(baseFeeStroops: number, surgeMultiplier: number = 1.0): NetworkFeeStats['tiers'] {
+export function calculateFeeTiers(
+  baseFeeStroops: number,
+  surgeMultiplier: number = 1.0
+): NetworkFeeStats['tiers'] {
   const effectiveBase = Math.max(100, Math.round(baseFeeStroops * surgeMultiplier));
   return {
     standard: {
@@ -1177,8 +1239,6 @@ export async function fetchStellarFeeStats(): Promise<NetworkFeeStats> {
   }
 }
 
-
-
 export interface PathPaymentSwapResult {
   success: boolean;
   txHash: string;
@@ -1203,13 +1263,23 @@ export async function swapViaPathPayment(options: {
   path?: Array<{ code: string; issuer?: string }>;
   onStatusUpdate?: TxStatusCallback;
 }): Promise<PathPaymentSwapResult> {
-  const { callerAddress, sendAsset, sendAmount, destAsset, destMin, path = [], onStatusUpdate } = options;
+  const {
+    callerAddress,
+    sendAsset,
+    sendAmount,
+    destAsset,
+    destMin,
+    path = [],
+    onStatusUpdate,
+  } = options;
   const toAsset = (a: { code: string; issuer?: string }) =>
     a.issuer ? new Asset(a.code, a.issuer) : Asset.native();
 
   onStatusUpdate?.('preparing', 'Validating wallet connection and account status...');
   if (!(await isConnected())) {
-    throw new Error('Freighter wallet extension is not detected. Please install and unlock Freighter.');
+    throw new Error(
+      'Freighter wallet extension is not detected. Please install and unlock Freighter.'
+    );
   }
   await ensureAccountExists(callerAddress);
 
@@ -1236,28 +1306,40 @@ export async function swapViaPathPayment(options: {
   onStatusUpdate?.('signing', 'Awaiting swap authorization in Freighter wallet...');
   let signResult: any;
   try {
-    signResult = await signTransaction(tx.toXDR(), { networkPassphrase: STELLAR_NETWORK_PASSPHRASE });
+    signResult = await signTransaction(tx.toXDR(), {
+      networkPassphrase: STELLAR_NETWORK_PASSPHRASE,
+    });
   } catch (err: any) {
     throw new Error(`Wallet signing cancelled or rejected: ${err.message || err}`);
   }
   if (signResult?.error) {
-    throw new Error(typeof signResult.error === 'string' ? signResult.error : signResult.error.message || 'Freighter rejected signature');
+    throw new Error(
+      typeof signResult.error === 'string'
+        ? signResult.error
+        : signResult.error.message || 'Freighter rejected signature'
+    );
   }
   const signedXdr = typeof signResult === 'string' ? signResult : signResult?.signedTxXdr || '';
   if (!signedXdr) throw new Error('Transaction signing was rejected or returned empty XDR.');
 
   onStatusUpdate?.('submitting', 'Broadcasting swap to the Stellar DEX...');
   try {
-    const res = await horizon.submitTransaction(TransactionBuilder.fromXDR(signedXdr, STELLAR_NETWORK_PASSPHRASE));
+    const res = await horizon.submitTransaction(
+      TransactionBuilder.fromXDR(signedXdr, STELLAR_NETWORK_PASSPHRASE)
+    );
     onStatusUpdate?.('success', 'Swap confirmed on Stellar!');
     return { success: true, txHash: res.hash, destMin };
   } catch (err: any) {
     const codes = err?.response?.data?.extras?.result_codes?.operations as string[] | undefined;
     if (codes?.includes('op_under_dest_min')) {
-      throw new Error('Price moved beyond your slippage tolerance. Refresh the quote or raise the tolerance.');
+      throw new Error(
+        'Price moved beyond your slippage tolerance. Refresh the quote or raise the tolerance.'
+      );
     }
     if (codes?.includes('op_no_trust')) {
-      throw new Error(`Your account needs a trustline for ${destAsset.code} before it can receive the swap.`);
+      throw new Error(
+        `Your account needs a trustline for ${destAsset.code} before it can receive the swap.`
+      );
     }
     throw new Error(`Swap failed: ${codes?.join(', ') || err?.message || err}`);
   }
@@ -1292,10 +1374,14 @@ export type ThresholdCategory = keyof AccountThresholds;
 /**
  * Loads the signer set and low/medium/high thresholds of a Stellar account from Horizon.
  */
-export async function fetchMultisigAccountInfo(accountAddress: string): Promise<MultisigAccountInfo> {
+export async function fetchMultisigAccountInfo(
+  accountAddress: string
+): Promise<MultisigAccountInfo> {
   const res = await fetch(`${HORIZON_URL}/accounts/${encodeURIComponent(accountAddress)}`);
   if (res.status === 404) {
-    throw new Error('Account was not found on the Stellar network. Fund it before using multi-sig.');
+    throw new Error(
+      'Account was not found on the Stellar network. Fund it before using multi-sig.'
+    );
   }
   if (!res.ok) {
     throw new Error(`Could not load account signers (${res.status})`);
@@ -1366,7 +1452,9 @@ export function getSignedKeysFromXdr(txXdr: string, signers: StellarSigner[]): s
  */
 export async function cosignTransactionXdr(txXdr: string, signerAddress: string): Promise<string> {
   if (!(await isConnected())) {
-    throw new Error('Freighter wallet extension is not detected. Please install and unlock Freighter.');
+    throw new Error(
+      'Freighter wallet extension is not detected. Please install and unlock Freighter.'
+    );
   }
   let signResult: any;
   try {
@@ -1379,7 +1467,9 @@ export async function cosignTransactionXdr(txXdr: string, signerAddress: string)
   }
   if (signResult?.error) {
     throw new Error(
-      typeof signResult.error === 'string' ? signResult.error : signResult.error.message || 'Freighter rejected signature'
+      typeof signResult.error === 'string'
+        ? signResult.error
+        : signResult.error.message || 'Freighter rejected signature'
     );
   }
   const signed = typeof signResult === 'string' ? signResult : signResult?.signedTxXdr || '';
@@ -1447,7 +1537,9 @@ export async function submitFeeBumpTransaction(params: {
   onStatusUpdate?.('preparing', 'Validating wallet connection for fee bump...');
 
   if (!(await isConnected())) {
-    throw new Error('Freighter wallet extension is not detected. Please install and unlock Freighter.');
+    throw new Error(
+      'Freighter wallet extension is not detected. Please install and unlock Freighter.'
+    );
   }
 
   await ensureAccountExists(feeSourceAddress);
@@ -1469,7 +1561,11 @@ export async function submitFeeBumpTransaction(params: {
     signedXdr = signResult;
   } else if (signResult && typeof signResult === 'object') {
     if (signResult.error) {
-      throw new Error(typeof signResult.error === 'string' ? signResult.error : (signResult.error.message || 'Freighter rejected signature'));
+      throw new Error(
+        typeof signResult.error === 'string'
+          ? signResult.error
+          : signResult.error.message || 'Freighter rejected signature'
+      );
     }
     signedXdr = signResult.signedTxXdr || signResult.signedTransaction || '';
   }
@@ -1490,13 +1586,19 @@ export async function submitFeeBumpTransaction(params: {
   }
 
   const txHash = sendRes.hash;
-  onStatusUpdate?.('polling', `Fee-bump submitted (tx: ${txHash.slice(0, 8)}...). Awaiting confirmation...`);
+  onStatusUpdate?.(
+    'polling',
+    `Fee-bump submitted (tx: ${txHash.slice(0, 8)}...). Awaiting confirmation...`
+  );
 
   for (let attempt = 0; attempt < 35; attempt++) {
     await new Promise((r) => setTimeout(r, 1500));
     const status = await server.getTransaction(txHash);
     if (status.status === 'SUCCESS') {
-      onStatusUpdate?.('success', 'Fee-bump transaction confirmed! Original transaction should now be processed.');
+      onStatusUpdate?.(
+        'success',
+        'Fee-bump transaction confirmed! Original transaction should now be processed.'
+      );
       return { success: true, txHash, returnValue: null };
     }
     if (status.status === 'FAILED') {
@@ -1504,7 +1606,9 @@ export async function submitFeeBumpTransaction(params: {
     }
   }
 
-  throw new Error(`Fee-bump timed out while awaiting ledger inclusion (tx: ${txHash}). Please verify on Stellar.Expert.`);
+  throw new Error(
+    `Fee-bump timed out while awaiting ledger inclusion (tx: ${txHash}). Please verify on Stellar.Expert.`
+  );
 }
 
 /**
@@ -1516,13 +1620,18 @@ export async function submitCoSignedTransaction(
 ): Promise<SorobanTxResult> {
   const server = getSorobanRpcServer();
   onStatusUpdate?.('submitting', 'Broadcasting co-signed transaction to Stellar network...');
-  const sendRes = await server.sendTransaction(TransactionBuilder.fromXDR(txXdr, STELLAR_NETWORK_PASSPHRASE));
+  const sendRes = await server.sendTransaction(
+    TransactionBuilder.fromXDR(txXdr, STELLAR_NETWORK_PASSPHRASE)
+  );
   if (sendRes.status === 'ERROR') {
     const detail = sendRes.errorResult ? JSON.stringify(sendRes.errorResult) : sendRes.status;
     throw new Error(`Transaction rejected by Stellar RPC: ${detail}`);
   }
   const txHash = sendRes.hash;
-  onStatusUpdate?.('polling', `Transaction submitted (tx: ${txHash.slice(0, 8)}...). Awaiting confirmation...`);
+  onStatusUpdate?.(
+    'polling',
+    `Transaction submitted (tx: ${txHash.slice(0, 8)}...). Awaiting confirmation...`
+  );
   for (let attempt = 0; attempt < 35; attempt++) {
     await new Promise((r) => setTimeout(r, 1500));
     const status = await server.getTransaction(txHash);
@@ -1583,11 +1692,7 @@ export function getResourceUtilization(
 ): { percentage: number; level: ResourceLevel } {
   const percentage = Math.min(100, Math.round((value / threshold.max) * 100));
   const level: ResourceLevel =
-    value >= threshold.critical
-      ? 'critical'
-      : value >= threshold.warning
-        ? 'warning'
-        : 'safe';
+    value >= threshold.critical ? 'critical' : value >= threshold.warning ? 'warning' : 'safe';
   return { percentage, level };
 }
 
@@ -1678,17 +1783,14 @@ export async function simulateSorobanTransaction(options: {
     };
     const sim = simulation as unknown as SimulationLike;
     const feeObject =
-      sim.minResourceFee && typeof sim.minResourceFee === 'object'
-        ? sim.minResourceFee
-        : undefined;
+      sim.minResourceFee && typeof sim.minResourceFee === 'object' ? sim.minResourceFee : undefined;
     const resources = feeObject?.resources;
 
     const cpuInstructions = Number(resources?.instructions ?? sim.cost?.cpuInsns ?? 0);
     const memoryBytes = Number(resources?.memoryBytes ?? sim.cost?.memBytes ?? 0);
     const rentBytes = Number(resources?.rentBytes ?? 0);
     const estimatedFeeStroops =
-      feeObject?.totalFee ??
-      (typeof sim.minResourceFee === 'string' ? sim.minResourceFee : '0');
+      feeObject?.totalFee ?? (typeof sim.minResourceFee === 'string' ? sim.minResourceFee : '0');
 
     const rawResult = {
       result: sim.result?.retval,
@@ -1846,16 +1948,14 @@ export async function confirmSorobanTransaction(
 /**
  * Fetches recent Soroban contract events for a contract within a ledger lookback window.
  */
-export async function fetchContractEvents(options: {
-  contractId?: string;
-  ledgerWindow?: number;
-  limit?: number;
-} = {}): Promise<any[]> {
-  const {
-    contractId = DEFAULT_ESCROW_CONTRACT_ID,
-    ledgerWindow = 300,
-    limit = 100,
-  } = options;
+export async function fetchContractEvents(
+  options: {
+    contractId?: string;
+    ledgerWindow?: number;
+    limit?: number;
+  } = {}
+): Promise<any[]> {
+  const { contractId = DEFAULT_ESCROW_CONTRACT_ID, ledgerWindow = 300, limit = 100 } = options;
 
   const server = getSorobanRpcServer();
   const latest = await server.getLatestLedger();

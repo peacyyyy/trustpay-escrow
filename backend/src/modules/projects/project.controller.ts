@@ -244,6 +244,7 @@ export const getProjects = async (req: AuthenticatedRequest, res: Response): Pro
       };
     });
 
+    const totalProjects = count ?? projects.length;
     const totalPages = Math.ceil(totalProjects / limit) || 1;
 
     return res.json({
@@ -271,7 +272,7 @@ export const getProjects = async (req: AuthenticatedRequest, res: Response): Pro
  * role is never overwritten, then reads the row back by its exact address.
  * Returns null on any failure — callers must not fall back to another user.
  */
-async function upsertUserIdByAddress(
+export async function upsertUserIdByAddress(
   stellarAddress: string,
   role: 'client' | 'freelancer'
 ): Promise<string | null> {

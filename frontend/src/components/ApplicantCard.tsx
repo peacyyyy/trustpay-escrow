@@ -1,9 +1,10 @@
 'use client';
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { toast } from 'sonner';
 import { ReputationStats, ReputationTier } from '@/types';
 import { deriveDeterministicReputation } from '@/lib/api';
+import { toSafeExternalUrl } from '@/lib/validators';
 import { ReputationScorecard, ReputationTierBadge } from './ReputationScorecard';
 import { CryptoId } from '@/components/ui/CryptoId';
 import { StarButton } from '@/components/StarredFreelancersList';
@@ -93,7 +94,9 @@ export function ApplicantCard({
     return base;
   }, [applicant.reputation, applicant.reputation_tier, applicant.reputationTier, walletAddr]);
 
-  const isExpired = applicant.expires_at ? formatTimeRemaining(new Date(applicant.expires_at)).isExpired : false;
+  const isExpired = applicant.expires_at
+    ? formatTimeRemaining(new Date(applicant.expires_at)).isExpired
+    : false;
 
   const notifyStatus = (message: string) => {
     setStatusAnnouncement(message);
@@ -175,7 +178,9 @@ export function ApplicantCard({
                 aria-label={isStarred ? 'Remove from saved contractors' : 'Save contractor'}
                 title={isStarred ? 'Remove from saved contractors' : 'Save contractor'}
                 className={`p-1 text-base transition-colors ${
-                  isStarred ? 'text-amber-400 hover:text-amber-300' : 'text-[#71717a] hover:text-amber-300'
+                  isStarred
+                    ? 'text-amber-400 hover:text-amber-300'
+                    : 'text-[#71717a] hover:text-amber-300'
                 }`}
                 data-testid="applicant-star-toggle"
               >
@@ -192,12 +197,13 @@ export function ApplicantCard({
 
         {/* Status Badge & Expiration Countdown */}
         <div className="self-start sm:self-center flex flex-wrap items-center gap-2">
-          {applicant.expires_at && (
-            <ProposalExpirationBadge expiresAt={applicant.expires_at} />
-          )}
+          {applicant.expires_at && <ProposalExpirationBadge expiresAt={applicant.expires_at} />}
           {currentStatus === 'pending' && (
             <span className="px-3 py-1 bg-[#451a03] text-[#f97316] border border-[#78350f] text-xs font-semibold rounded-full inline-flex items-center gap-1.5">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#f97316] animate-pulse" aria-hidden="true"></span>
+              <span
+                className="w-1.5 h-1.5 rounded-full bg-[#f97316] animate-pulse"
+                aria-hidden="true"
+              ></span>
               Pending Review
             </span>
           )}
@@ -222,17 +228,11 @@ export function ApplicantCard({
       </div>
 
       {/* Historical Trust & Reputation Profile Scorecard */}
-      <ReputationScorecard
-        address={walletAddr}
-        stats={reputationData}
-        variant="compact"
-      />
+      <ReputationScorecard address={walletAddr} stats={reputationData} variant="compact" />
 
       {/* Cover Note Section */}
       <div className="space-y-1.5">
-        <h4 className="text-xs font-bold text-[#e4e4e7] uppercase tracking-wider">
-          Cover Note
-        </h4>
+        <h4 className="text-xs font-bold text-[#e4e4e7] uppercase tracking-wider">Cover Note</h4>
         <div className="bg-[#18181b] p-3.5 rounded-xl border border-[#27272a]">
           <TruncatedText text={coverText} lines={3} />
         </div>
@@ -263,16 +263,23 @@ export function ApplicantCard({
           <h4 className="text-[11px] font-semibold text-[#71717a] uppercase tracking-wider">
             Portfolio Link
           </h4>
-          <a
-            href={portfolioUrl.startsWith('http') ? portfolioUrl : `https://${portfolioUrl}`}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center space-x-1.5 text-xs text-indigo-400 hover:text-indigo-300 font-medium hover:underline bg-indigo-500/10 px-3 py-1.5 rounded-xl border border-indigo-500/20 transition-all max-w-full truncate"
-          >
-            <span aria-hidden="true">🌐</span>
-            <span className="truncate">{portfolioUrl}</span>
-            <span aria-hidden="true">↗</span>
-          </a>
+          {toSafeExternalUrl(portfolioUrl) ? (
+            <a
+              href={toSafeExternalUrl(portfolioUrl) || '#'}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center space-x-1.5 text-xs text-indigo-400 hover:text-indigo-300 font-medium hover:underline bg-indigo-500/10 px-3 py-1.5 rounded-xl border border-indigo-500/20 transition-all max-w-full truncate"
+            >
+              <span aria-hidden="true">🌐</span>
+              <span className="truncate">{portfolioUrl}</span>
+              <span aria-hidden="true">↗</span>
+            </a>
+          ) : (
+            <span className="inline-flex items-center space-x-1.5 text-xs text-red-400 font-semibold bg-red-500/10 px-3 py-1.5 rounded-xl border border-red-500/20">
+              <span aria-hidden="true">⚠️</span>
+              <span>Invalid Portfolio URL</span>
+            </span>
+          )}
         </div>
       )}
 
@@ -300,7 +307,12 @@ export function ApplicantCard({
           )}
           {applicant.created_at && (
             <span className="text-[11px] text-[#71717a]">
-              Applied on: {new Date(applicant.created_at).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })}
+              Applied on:{' '}
+              {new Date(applicant.created_at).toLocaleDateString(undefined, {
+                year: 'numeric',
+                month: 'short',
+                day: 'numeric',
+              })}
             </span>
           )}
         </div>
@@ -351,7 +363,13 @@ export function ApplicantCard({
                   : 'bg-[#052e16] hover:bg-[#14532d] text-[#22c55e] hover:text-white border border-[#14532d] shadow-emerald-950/40'
               }`}
             >
-              <span>{actionLoading === 'accept' ? 'Accepting...' : isExpired ? 'Quote Expired' : 'Accept Application'}</span>
+              <span>
+                {actionLoading === 'accept'
+                  ? 'Accepting...'
+                  : isExpired
+                    ? 'Quote Expired'
+                    : 'Accept Application'}
+              </span>
               <span aria-hidden="true">{isExpired ? '✕' : '✓'}</span>
             </button>
           </div>

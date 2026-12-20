@@ -7,6 +7,7 @@ import cookieParser from 'cookie-parser';
 
 import { logger, stream } from './shared/utils/logger.js';
 import { correlationMiddleware, getRequestId } from './shared/middleware/correlation.js';
+import { csrfProtection } from './shared/middleware/csrf.js';
 import { AppError } from './shared/utils/errors.js';
 import analyticsRouter from './modules/analytics/analytics.routes.js';
 import authRouter from './modules/auth/auth.routes.js';
@@ -23,6 +24,7 @@ import { env } from './config/env.js';
 
 export const app = express();
 app.set('trust proxy', 1);
+app.set('query parser', 'extended');
 
 const corsOptions: cors.CorsOptions = {
   origin: (origin, callback) => {
@@ -33,9 +35,27 @@ const corsOptions: cors.CorsOptions = {
     }
   },
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-Id'],
+  allowedHeaders: [
+    'Content-Type',
+    'Authorization',
+    'X-Request-Id',
+    'X-Requested-With',
+    'X-CSRF-Token',
+  ],
   credentials: true,
 };
+
+export function redactSensitiveUrl(rawUrl: string): string {
+  if (!rawUrl || !rawUrl.includes('?')) return rawUrl;
+  return rawUrl.replace(/([?&](?:token|ticket)=)[^&#]*/gi, '$1[REDACTED]');
+}
+
+morgan.token('redacted-url', (req: express.Request) =>
+  redactSensitiveUrl(req.originalUrl || req.url || '')
+);
+
+const MORGAN_REDACTED_COMBINED =
+  ':remote-addr - :remote-user [:date[clf]] ":method :redacted-url HTTP/:http-version" :status :res[content-length] ":referrer" ":user-agent"';
 
 app.use(correlationMiddleware);
 app.use(cors(corsOptions));
@@ -139,8 +159,14 @@ app.get('/health/ready', async (_req, res) => {
   });
 });
 
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'Route not found' });
+});
+
 // Centralized Catch-All Error Handler Middleware
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) return next(err);
+
   const requestId = getRequestId();
   const statusCode = err instanceof AppError ? err.statusCode : err.status || err.statusCode || 500;
   logger.error(`Unhandled error: ${err.message}`, {

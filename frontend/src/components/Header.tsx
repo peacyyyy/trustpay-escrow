@@ -55,6 +55,9 @@ export function Header({ showDashboardLink = true }: HeaderProps) {
           <a href="#faq" className="hover:text-white transition-colors">
             {t('nav.faq')}
           </a>
+          <Link href="/analytics" className="hover:text-white transition-colors">
+            Analytics
+          </Link>
         </nav>
 
         <div className="flex items-center space-x-3">

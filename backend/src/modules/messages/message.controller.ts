@@ -16,6 +16,8 @@ export {
 } from '../../shared/utils/projectAccess.js';
 export type { ProjectParticipantsInfo } from '../../shared/utils/projectAccess.js';
 
+const MAX_MESSAGE_LENGTH = 10_000;
+
 /**
  * GET /api/projects/:projectId/messages
  * Retrieves chat history for a project. Enforces participant authorization (IDOR protection).

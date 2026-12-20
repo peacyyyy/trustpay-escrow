@@ -8,7 +8,7 @@ import { getPagination } from '@/lib/pagination';
 import { useRouter } from 'next/navigation';
 import { useWalletStore, canSubmitProposal, canRaiseDispute } from '@/store/walletStore';
 import { raiseDisputeOnChain } from '@/lib/soroban';
-import { authFetch } from '@/lib/api';
+import { authFetch, buildProjectsQuery } from '@/lib/api';
 import { AccessibleModal } from '@/components/a11y/AccessibleModal';
 
 import { Milestone, Project, Proposal } from '@/types';
@@ -129,7 +129,16 @@ export function FreelancerDashboard() {
   const [pageSize, setPageSize] = useState(10);
   const listRef = useRef<HTMLDivElement>(null);
   const projectRequest = useRef(0);
+  const projectAbort = useRef<AbortController | null>(null);
   const [totalProjects, setTotalProjects] = useState(0);
+
+  // Debounce text search by 250ms before it is sent to the server
+  const [debouncedSearch, setDebouncedSearch] = useState(searchQuery);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(searchQuery), 250);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+  useEffect(() => () => projectAbort.current?.abort(), []);
 
   // Open Apply Modal and pre-fill wallet address
   const handleOpenApplyModal = (proj: Project) => {
@@ -305,10 +314,15 @@ export function FreelancerDashboard() {
   // Fetch real projects from backend
   const fetchBackendProjects = async (pageToFetch = currentPage, size = pageSize) => {
     const requestId = ++projectRequest.current;
+    // Cancel any superseded in-flight request so a slow older response cannot overwrite newer results
+    projectAbort.current?.abort();
+    const controller = new AbortController();
+    projectAbort.current = controller;
     setLoading(true);
     try {
       const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
-      const res = await fetch(`${apiUrl}/api/projects?page=${pageToFetch}&limit=${size}`);
+      const query = buildProjectsQuery(pageToFetch, size, { q: debouncedSearch, category: selectedCategory });
+      const res = await fetch(`${apiUrl}/api/projects?${query}`, { signal: controller.signal });
       if (res.ok) {
         const data = await res.json();
         if (requestId !== projectRequest.current) return;
@@ -355,6 +369,7 @@ export function FreelancerDashboard() {
         }
       }
     } catch (err) {
+      if (controller.signal.aborted) return;
       if (requestId === projectRequest.current) toast.error('Could not load projects from backend');
     } finally {
       if (requestId === projectRequest.current) setLoading(false);
@@ -392,8 +407,12 @@ export function FreelancerDashboard() {
     }
   };
 
+  // Any filter change refetches from page 1
   useEffect(() => {
     fetchBackendProjects(1);
+  }, [address, debouncedSearch, selectedCategory]);
+
+  useEffect(() => {
     fetchMyProposals();
   }, [address]);
 
@@ -462,13 +481,8 @@ export function FreelancerDashboard() {
     }
   };
 
-  // Filtered projects
-  const filteredProjects = projects.filter(p => {
-    const matchesSearch = p.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                          p.description.toLowerCase().includes(searchQuery.toLowerCase());
-    const matchesCategory = selectedCategory === 'All' || p.category === selectedCategory;
-    return matchesSearch && matchesCategory;
-  });
+  // Projects are already filtered server-side via query params
+  const filteredProjects = projects;
 
   // Handle Proposal Submission via Backend API
   const handleSubmitProposal = async (e: React.FormEvent) => {

@@ -1,4 +1,4 @@
-import { supabase } from './src/config/supabase.js';
+import { supabase } from '../src/config/supabase.js';
 
 async function applyMigration() {
   console.log("Checking and updating users table schema for multi-role capability...");

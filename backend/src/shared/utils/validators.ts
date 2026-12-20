@@ -641,3 +641,72 @@ export const resolveDisputeSchema = z.object({
     .min(10, 'resolution_details must be at least 10 characters')
     .max(5000, 'resolution_details is too long'),
 });
+
+// ==============================================================================
+// Additional Shared API Request/Response Schemas (OpenAPI 3.1 / #482)
+// ==============================================================================
+
+export const authVerifySchema = z.object({
+  transaction: z.string().min(1, 'Signed SEP-0010 challenge transaction XDR is required'),
+  email: z.string().email('Valid email address is required').optional(),
+});
+
+export type AuthVerifyInput = z.infer<typeof authVerifySchema>;
+
+export const createMilestonesRequestSchema = z.object({
+  projectId: z.string().min(1, 'Project ID is required'),
+  milestones: milestoneArraySchema,
+});
+
+export type CreateMilestonesRequestInput = z.infer<typeof createMilestonesRequestSchema>;
+
+export const connectWalletSchema = z.object({
+  stellar_address: stellarPublicKeySchema,
+  email: z.string().email('Valid email address is required').optional(),
+});
+
+export type ConnectWalletInput = z.infer<typeof connectWalletSchema>;
+
+const notificationIntervalsSchema = z.object({
+  '7d': z.boolean().optional(),
+  '3d': z.boolean().optional(),
+  '24h': z.boolean().optional(),
+  '2h': z.boolean().optional(),
+});
+
+const notificationChannelsSchema = z.object({
+  in_app: z.boolean().optional(),
+  browser_push: z.boolean().optional(),
+  telegram: z.boolean().optional(),
+});
+
+export const notificationPreferencesSchema = z.object({
+  preferences: z
+    .object({
+      intervals: notificationIntervalsSchema.optional(),
+      channels: notificationChannelsSchema.optional(),
+      telegramChatId: z.string().max(128).optional(),
+      telegram_chat_id: z.string().max(128).optional(),
+    })
+    .optional(),
+  intervals: notificationIntervalsSchema.optional(),
+  channels: notificationChannelsSchema.optional(),
+  telegramChatId: z.string().max(128).optional(),
+  telegram_chat_id: z.string().max(128).optional(),
+});
+
+export type NotificationPreferencesInput = z.infer<typeof notificationPreferencesSchema>;
+
+export const sendMessageSchema = z.object({
+  sender_address: stellarPublicKeySchema.optional(),
+  receiver_address: stellarPublicKeySchema,
+  content: z.string().trim().min(1, 'Message content is required').max(10_000),
+});
+
+export type SendMessageInput = z.infer<typeof sendMessageSchema>;
+
+export const apiErrorSchema = z.object({
+  error: z.string(),
+  details: z.any().optional(),
+  requestId: z.string().optional(),
+});

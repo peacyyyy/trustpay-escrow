@@ -12,6 +12,8 @@ import {
   httpsUrlSchema,
   validateProposal,
   validateDeliverable,
+  toSafeExternalUrl,
+  isSafeExternalUrl,
 } from './validators';
 
 describe('Frontend Form Validators', () => {
@@ -20,7 +22,8 @@ describe('Frontend Form Validators', () => {
   it('validates correct project form data', () => {
     const validProject = {
       title: 'Soroban Milestone Escrow Application',
-      description: 'Comprehensive milestone payment escrow built on Stellar blockchain infrastructure.',
+      description:
+        'Comprehensive milestone payment escrow built on Stellar blockchain infrastructure.',
       category: 'Development',
       budget: 2500,
       deadline: futureDate,
@@ -38,7 +41,8 @@ describe('Frontend Form Validators', () => {
   it('rejects title shorter than 5 characters', () => {
     const invalidProject = {
       title: 'Esc',
-      description: 'Comprehensive milestone payment escrow built on Stellar blockchain infrastructure.',
+      description:
+        'Comprehensive milestone payment escrow built on Stellar blockchain infrastructure.',
       category: 'Development',
       budget: 1000,
       deadline: futureDate,
@@ -159,7 +163,9 @@ describe('GitHub pull request URL validation', () => {
   });
 
   it('extracts owner, repository, and pull number', () => {
-    expect(parseGitHubPullRequestUrl('https://github.com/Abidoyesimze/trustpay-escrow/pull/130')).toEqual({
+    expect(
+      parseGitHubPullRequestUrl('https://github.com/Abidoyesimze/trustpay-escrow/pull/130')
+    ).toEqual({
       owner: 'Abidoyesimze',
       repo: 'trustpay-escrow',
       number: 130,
@@ -174,19 +180,29 @@ describe('GitHub pull request URL validation', () => {
       status: 200,
       json: async () => ({ number: 130, state: 'open', title: 'Add globe' }),
     });
-    const result = await verifyGitHubPullRequest('https://github.com/owner/repo/pull/130', okFetch as unknown as typeof fetch);
+    const result = await verifyGitHubPullRequest(
+      'https://github.com/owner/repo/pull/130',
+      okFetch as unknown as typeof fetch
+    );
     expect(result).toMatchObject({ verified: true, state: 'open', title: 'Add globe' });
     expect(okFetch).toHaveBeenCalledWith(
       'https://api.github.com/repos/owner/repo/pulls/130',
       expect.objectContaining({ headers: expect.any(Object) })
     );
 
-    const missingFetch = vi.fn().mockResolvedValue({ ok: false, status: 404, json: async () => ({}) });
+    const missingFetch = vi
+      .fn()
+      .mockResolvedValue({ ok: false, status: 404, json: async () => ({}) });
     await expect(
-      verifyGitHubPullRequest('https://github.com/owner/repo/pull/130', missingFetch as unknown as typeof fetch)
+      verifyGitHubPullRequest(
+        'https://github.com/owner/repo/pull/130',
+        missingFetch as unknown as typeof fetch
+      )
     ).resolves.toMatchObject({ verified: false });
 
-    expect((await verifyGitHubPullRequest('not a url', okFetch as unknown as typeof fetch)).verified).toBe(false);
+    expect(
+      (await verifyGitHubPullRequest('not a url', okFetch as unknown as typeof fetch)).verified
+    ).toBe(false);
   });
 
   it('validates the complete deliverable submission payload', () => {
@@ -197,7 +213,153 @@ describe('GitHub pull request URL validation', () => {
     };
     expect(deliverableSubmissionSchema.safeParse(payload).success).toBe(true);
     expect(
-      deliverableSubmissionSchema.safeParse({ ...payload, githubPrUrls: ['https://github.com/owner/repo/issues/1'] }).success
+      deliverableSubmissionSchema.safeParse({
+        ...payload,
+        githubPrUrls: ['https://github.com/owner/repo/issues/1'],
+      }).success
     ).toBe(false);
+  });
+});
+
+describe('Safe External URL Validation (toSafeExternalUrl)', () => {
+  describe('blocks dangerous protocols', () => {
+    it('blocks javascript: URIs', () => {
+      expect(toSafeExternalUrl('javascript:alert(1)')).toBeNull();
+      expect(toSafeExternalUrl('javascript:void(0)')).toBeNull();
+      expect(toSafeExternalUrl('javascript:console.log("xss")')).toBeNull();
+    });
+
+    it('blocks mixed-case javascript: URIs', () => {
+      expect(toSafeExternalUrl('JaVaScRiPt:alert(1)')).toBeNull();
+      expect(toSafeExternalUrl('JAVASCRIPT:alert(1)')).toBeNull();
+      expect(toSafeExternalUrl('jAvAsCrIpT:alert(1)')).toBeNull();
+    });
+
+    it('blocks javascript: with control character padding', () => {
+      expect(toSafeExternalUrl(' javascript:alert(1)')).toBeNull();
+      expect(toSafeExternalUrl('javascript\x00:alert(1)')).toBeNull();
+      expect(toSafeExternalUrl('java\t\nscript:alert(1)')).toBeNull();
+    });
+
+    it('blocks vbscript: URIs', () => {
+      expect(toSafeExternalUrl('vbscript:msgbox(1)')).toBeNull();
+      expect(toSafeExternalUrl('VBScript:alert(1)')).toBeNull();
+    });
+
+    it('blocks file: URIs', () => {
+      expect(toSafeExternalUrl('file:///etc/passwd')).toBeNull();
+      expect(toSafeExternalUrl('file://C:\\Windows\\System32')).toBeNull();
+    });
+
+    it('blocks data:text/html URIs', () => {
+      expect(toSafeExternalUrl('data:text/html,<script>alert(1)</script>')).toBeNull();
+      expect(
+        toSafeExternalUrl('data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==')
+      ).toBeNull();
+    });
+  });
+
+  describe('allows safe HTTPS URLs', () => {
+    it('allows valid HTTPS URLs', () => {
+      expect(toSafeExternalUrl('https://github.com/stellar/soroban')).toBe(
+        'https://github.com/stellar/soroban'
+      );
+      expect(toSafeExternalUrl('https://figma.com/@designer/prototype')).toBe(
+        'https://figma.com/@designer/prototype'
+      );
+      expect(toSafeExternalUrl('https://demo.app.com/preview?page=1&id=123')).toBe(
+        'https://demo.app.com/preview?page=1&id=123'
+      );
+    });
+
+    it('preserves query strings and fragments', () => {
+      const url = 'https://example.com/path?query=value#section';
+      expect(toSafeExternalUrl(url)).toBe(url);
+    });
+  });
+
+  describe('handles localhost in development', () => {
+    it('allows http://localhost URLs', () => {
+      expect(toSafeExternalUrl('http://localhost:3000')).toBe('http://localhost:3000');
+      expect(toSafeExternalUrl('http://localhost:3000/api/data')).toBe(
+        'http://localhost:3000/api/data'
+      );
+    });
+
+    it('allows http://127.0.0.1 URLs', () => {
+      expect(toSafeExternalUrl('http://127.0.0.1:8080')).toBe('http://127.0.0.1:8080');
+    });
+  });
+
+  describe('normalizes IPFS URLs', () => {
+    it('converts ipfs:// URLs to HTTPS gateway URLs', () => {
+      expect(toSafeExternalUrl('ipfs://QmXxQQ...')).toBe('https://ipfs.io/ipfs/QmXxQQ...');
+      expect(toSafeExternalUrl('ipfs://bafyreibzzzzzzzzzz')).toBe(
+        'https://ipfs.io/ipfs/bafyreibzzzzzzzzzz'
+      );
+    });
+
+    it('preserves IPFS paths', () => {
+      expect(toSafeExternalUrl('ipfs://QmXxQQ.../file.pdf')).toBe(
+        'https://ipfs.io/ipfs/QmXxQQ.../file.pdf'
+      );
+    });
+
+    it('handles mixed-case ipfs:// protocol', () => {
+      expect(toSafeExternalUrl('IPFS://QmXxQQ...')).toBe('https://ipfs.io/ipfs/QmXxQQ...');
+    });
+  });
+
+  describe('handles blob: URLs conditionally', () => {
+    it('blocks blob: URLs by default', () => {
+      expect(toSafeExternalUrl('blob:https://example.com/uuid')).toBeNull();
+    });
+
+    it('allows blob: URLs when allowBlob is true', () => {
+      const blobUrl = 'blob:https://example.com/f26a3f85-fb2b-11ea-adc1-0242ac120002';
+      expect(toSafeExternalUrl(blobUrl, { allowBlob: true })).toBe(blobUrl);
+    });
+  });
+
+  describe('handles edge cases', () => {
+    it('returns null for null/undefined/empty inputs', () => {
+      expect(toSafeExternalUrl(null)).toBeNull();
+      expect(toSafeExternalUrl(undefined)).toBeNull();
+      expect(toSafeExternalUrl('')).toBeNull();
+      expect(toSafeExternalUrl('   ')).toBeNull();
+    });
+
+    it('trims whitespace from valid URLs', () => {
+      expect(toSafeExternalUrl('  https://example.com  ')).toBe('https://example.com');
+    });
+
+    it('rejects non-HTTPS URLs', () => {
+      expect(toSafeExternalUrl('http://insecure.site')).toBeNull();
+      expect(toSafeExternalUrl('ftp://files.example.com')).toBeNull();
+      expect(toSafeExternalUrl('/relative/path')).toBeNull();
+    });
+
+    it('rejects malformed URLs', () => {
+      expect(toSafeExternalUrl('not-a-url')).toBeNull();
+      expect(toSafeExternalUrl('example.com')).toBeNull();
+    });
+  });
+
+  describe('isSafeExternalUrl helper', () => {
+    it('returns true for safe URLs', () => {
+      expect(isSafeExternalUrl('https://github.com/stellar/soroban')).toBe(true);
+      expect(isSafeExternalUrl('http://localhost:3000')).toBe(true);
+    });
+
+    it('returns false for unsafe URLs', () => {
+      expect(isSafeExternalUrl('javascript:alert(1)')).toBe(false);
+      expect(isSafeExternalUrl('data:text/html,<script>alert(1)</script>')).toBe(false);
+    });
+
+    it('respects allowBlob option', () => {
+      const blobUrl = 'blob:https://example.com/uuid';
+      expect(isSafeExternalUrl(blobUrl)).toBe(false);
+      expect(isSafeExternalUrl(blobUrl, { allowBlob: true })).toBe(true);
+    });
   });
 });

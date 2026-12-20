@@ -1,7 +1,7 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import request from 'supertest';
 import { fakeSupabase } from './helpers/fakeSupabase.js';
-import { createPersonas, flushAsync, seedBaseTables } from './helpers/testHarness.js';
+import { createPersonas, seedBaseTables } from './helpers/testHarness.js';
 
 vi.mock('../config/supabase.js', async () => {
   const { fakeSupabase } = await import('./helpers/fakeSupabase.js');
@@ -9,6 +9,9 @@ vi.mock('../config/supabase.js', async () => {
 });
 
 const { app } = await import('../app.js');
+const { notificationQueue } = await import('../modules/notifications/notificationQueue.service.js');
+
+afterEach(() => notificationQueue.drain());
 
 describe('Milestones End-to-End Lifecycle & RBAC Integration Suite (#365)', () => {
   const personas = createPersonas();
@@ -138,7 +141,7 @@ describe('Milestones End-to-End Lifecycle & RBAC Integration Suite (#365)', () =
       .send({ status: 'approved' });
     expect(approvedM1.status).toBe(200);
 
-    await flushAsync();
+    await notificationQueue.drain();
     const notifTypes = fakeSupabase.table('notifications').map((n) => n.type);
     expect(notifTypes).toEqual(
       expect.arrayContaining(['milestone_submitted', 'revision_requested', 'milestone_approved'])

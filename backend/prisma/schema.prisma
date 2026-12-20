@@ -299,3 +299,36 @@ model Review {
   @@index([revieweeAddress], map: "idx_reviews_reviewee")
   @@map("reviews")
 }
+
+model CollaborationDocument {
+  roomId      String   @id @map("room_id")
+  stateBase64 String   @map("state_base64")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@map("collaboration_documents")
+}
+
+model AuditLog {
+  projectId    String   @map("project_id") @db.Uuid
+  sequence     Int
+  actorAddress String?  @map("actor_address")
+  action       String
+  metadataJson String   @map("metadata_json")
+  txHash       String?  @map("tx_hash")
+  ledger       BigInt?
+  eventId      String?  @unique @map("event_id")
+  prevHash     String?  @map("prev_hash")
+  entryHash    String   @map("entry_hash")
+  createdAt    DateTime @map("created_at") @db.Timestamptz
+
+  @@id([projectId, sequence])
+  @@map("project_audit_log")
+}
+
+model AuditHead {
+  projectId String @id @map("project_id") @db.Uuid
+  sequence  Int
+  entryHash String @map("entry_hash")
+
+  @@map("project_audit_heads")
+}

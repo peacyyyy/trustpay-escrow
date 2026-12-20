@@ -1,5 +1,5 @@
 import { celebrateEscrow } from '@/lib/confetti';
-import { authFetch } from '@/lib/api';
+import { authFetch, createAuthenticatedEventSource } from '@/lib/api';
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { useWalletStore } from '@/store/walletStore';
 import {
@@ -14,50 +14,60 @@ import { toast } from 'sonner';
 const getApiUrl = () => process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
 
 export function useNotifications() {
-  const { address, token } = useWalletStore();
+  const { address } = useWalletStore();
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState<number>(0);
   const [loading, setLoading] = useState<boolean>(false);
-  const [preferences, setPreferences] = useState<NotificationPreferences>(DEFAULT_NOTIFICATION_PREFERENCES);
+  const [preferences, setPreferences] = useState<NotificationPreferences>(
+    DEFAULT_NOTIFICATION_PREFERENCES
+  );
   const [preferencesLoading, setPreferencesLoading] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<NotificationCategory>('all');
 
-  const fetchNotifications = useCallback(async (silent = false) => {
-    if (!address) {
-      setNotifications([]);
-      setUnreadCount(0);
-      return;
-    }
-
-    if (!silent) setLoading(true);
-
-    try {
-      const apiUrl = getApiUrl();
-      const res = await authFetch(`${apiUrl}/api/notifications/${encodeURIComponent(address)}`);
-      
-      if (!res.ok) {
-        throw new Error('Failed to fetch notifications');
+  const fetchNotifications = useCallback(
+    async (silent = false) => {
+      if (!address) {
+        setNotifications([]);
+        setUnreadCount(0);
+        return;
       }
 
-      const data = await res.json();
-      setNotifications(data.notifications || []);
-      setUnreadCount(data.unreadCount || 0);
-    } catch (err: unknown) {
-      if (!silent) {
-        console.error('Error loading notifications:', err);
-      }
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }, [address]);
+      if (!silent) setLoading(true);
 
-  const mergePreferences = useCallback((value: Partial<NotificationPreferences> & { telegram_chat_id?: string } | null | undefined): NotificationPreferences => {
-    return {
-      intervals: { ...DEFAULT_NOTIFICATION_PREFERENCES.intervals, ...(value?.intervals || {}) },
-      channels: { ...DEFAULT_NOTIFICATION_PREFERENCES.channels, ...(value?.channels || {}) },
-      telegramChatId: value?.telegramChatId ?? value?.telegram_chat_id ?? '',
-    };
-  }, []);
+      try {
+        const apiUrl = getApiUrl();
+        const res = await authFetch(`${apiUrl}/api/notifications/${encodeURIComponent(address)}`);
+
+        if (!res.ok) {
+          throw new Error('Failed to fetch notifications');
+        }
+
+        const data = await res.json();
+        setNotifications(data.notifications || []);
+        setUnreadCount(data.unreadCount || 0);
+      } catch (err: unknown) {
+        if (!silent) {
+          console.error('Error loading notifications:', err);
+        }
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [address]
+  );
+
+  const mergePreferences = useCallback(
+    (
+      value: (Partial<NotificationPreferences> & { telegram_chat_id?: string }) | null | undefined
+    ): NotificationPreferences => {
+      return {
+        intervals: { ...DEFAULT_NOTIFICATION_PREFERENCES.intervals, ...(value?.intervals || {}) },
+        channels: { ...DEFAULT_NOTIFICATION_PREFERENCES.channels, ...(value?.channels || {}) },
+        telegramChatId: value?.telegramChatId ?? value?.telegram_chat_id ?? '',
+      };
+    },
+    []
+  );
 
   const fetchPreferences = useCallback(async () => {
     if (!address) {
@@ -88,38 +98,41 @@ export function useNotifications() {
     }
   }, [address, mergePreferences]);
 
-  const savePreferences = useCallback(async (next: NotificationPreferences): Promise<boolean> => {
-    const merged = mergePreferences(next);
-    setPreferences(merged);
+  const savePreferences = useCallback(
+    async (next: NotificationPreferences): Promise<boolean> => {
+      const merged = mergePreferences(next);
+      setPreferences(merged);
 
-    try {
-      window.localStorage.setItem('trustpay-notification-preferences', JSON.stringify(merged));
-    } catch {
-      // localStorage is best-effort only.
-    }
+      try {
+        window.localStorage.setItem('trustpay-notification-preferences', JSON.stringify(merged));
+      } catch {
+        // localStorage is best-effort only.
+      }
 
-    if (!address) return true;
+      if (!address) return true;
 
-    try {
-      const apiUrl = getApiUrl();
-      const res = await authFetch(`${apiUrl}/api/users/me/notification-preferences`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ preferences: merged }),
-      });
-      if (!res.ok) {
+      try {
+        const apiUrl = getApiUrl();
+        const res = await authFetch(`${apiUrl}/api/users/me/notification-preferences`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ preferences: merged }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          toast.error(data.error || 'Failed to sync notification preferences');
+          return false;
+        }
         const data = await res.json().catch(() => ({}));
-        toast.error(data.error || 'Failed to sync notification preferences');
+        if (data.preferences) setPreferences(mergePreferences(data.preferences));
+        return true;
+      } catch {
+        toast.error('Failed to sync notification preferences');
         return false;
       }
-      const data = await res.json().catch(() => ({}));
-      if (data.preferences) setPreferences(mergePreferences(data.preferences));
-      return true;
-    } catch {
-      toast.error('Failed to sync notification preferences');
-      return false;
-    }
-  }, [address, mergePreferences]);
+    },
+    [address, mergePreferences]
+  );
 
   // Initial fetch, SSE real-time stream subscription, and relaxed background heartbeat sync
   useEffect(() => {
@@ -128,53 +141,55 @@ export function useNotifications() {
 
     if (!address) return;
 
-    // Connect to Server-Sent Events (SSE) Push Gateway
-    let eventSource: EventSource | null = null;
-    try {
-      const apiUrl = getApiUrl();
-      const queryToken = token ? `?token=${encodeURIComponent(token)}` : '';
-      const streamUrl = `${apiUrl}/api/notifications/stream/${encodeURIComponent(address)}${queryToken}`;
+    let cleanup: (() => void) | null = null;
 
-      eventSource = new EventSource(streamUrl, { withCredentials: true });
+    (async () => {
+      try {
+        const apiUrl = getApiUrl();
+        const streamUrl = `${apiUrl}/api/notifications/stream/${encodeURIComponent(address)}`;
 
-      // Handle real-time pushed notification
-      eventSource.addEventListener('notification', (e) => {
-        try {
-          const newNotification: NotificationItem = JSON.parse(e.data);
-          setNotifications((prev) => {
-            if (prev.some((n) => n.id === newNotification.id)) return prev;
-            return [newNotification, ...prev];
-          });
-          setUnreadCount((prev) => prev + 1);
+        const { eventSource, cleanup: cleanupFn } = await createAuthenticatedEventSource(streamUrl);
+        cleanup = cleanupFn;
 
-          if (newNotification.type === 'escrow_final_release') celebrateEscrow();
+        // Handle real-time pushed notification
+        eventSource.addEventListener('notification', (e) => {
+          try {
+            const newNotification: NotificationItem = JSON.parse(e.data);
+            setNotifications((prev) => {
+              if (prev.some((n) => n.id === newNotification.id)) return prev;
+              return [newNotification, ...prev];
+            });
+            setUnreadCount((prev) => prev + 1);
 
-          toast.info(newNotification.title || 'New Notification', {
-            description: newNotification.message,
-          });
-        } catch (err) {
-          console.error('Error parsing real-time notification payload:', err);
-        }
-      });
+            if (newNotification.type === 'escrow_final_release') celebrateEscrow();
 
-      // Handle real-time unread count sync
-      eventSource.addEventListener('unread_count', (e) => {
-        try {
-          const payload = JSON.parse(e.data);
-          if (typeof payload.count === 'number') {
-            setUnreadCount(payload.count);
+            toast.info(newNotification.title || 'New Notification', {
+              description: newNotification.message,
+            });
+          } catch (err) {
+            console.error('Error parsing real-time notification payload:', err);
           }
-        } catch (err) {
-          console.error('Error parsing unread count payload:', err);
-        }
-      });
+        });
 
-      eventSource.onerror = () => {
-        // Browser EventSource automatically attempts reconnection
-      };
-    } catch (err) {
-      console.warn('Real-time SSE notification stream could not be established:', err);
-    }
+        // Handle real-time unread count sync
+        eventSource.addEventListener('unread_count', (e) => {
+          try {
+            const payload = JSON.parse(e.data);
+            if (typeof payload.count === 'number') {
+              setUnreadCount(payload.count);
+            }
+          } catch (err) {
+            console.error('Error parsing unread count payload:', err);
+          }
+        });
+
+        eventSource.onerror = () => {
+          // Browser EventSource automatically attempts reconnection
+        };
+      } catch (err) {
+        console.warn('Real-time SSE notification stream could not be established:', err);
+      }
+    })();
 
     // Relaxed background polling every 60s as a resilient fallback
     const interval = setInterval(() => {
@@ -183,20 +198,18 @@ export function useNotifications() {
 
     return () => {
       clearInterval(interval);
-      if (eventSource) {
-        eventSource.close();
+      if (cleanup) {
+        cleanup();
       }
     };
-  }, [address, token, fetchNotifications, fetchPreferences]);
+  }, [address, fetchNotifications, fetchPreferences]);
 
   // Mark single notification as read
   const markAsRead = async (id: string) => {
     if (!id) return;
 
     // Optimistic UI update
-    setNotifications((prev) =>
-      prev.map((n) => (n.id === id ? { ...n, is_read: true } : n))
-    );
+    setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, is_read: true } : n)));
     setUnreadCount((prev) => Math.max(0, prev - 1));
 
     try {
@@ -224,9 +237,12 @@ export function useNotifications() {
 
     try {
       const apiUrl = getApiUrl();
-      const res = await authFetch(`${apiUrl}/api/notifications/read-all/${encodeURIComponent(address)}`, {
-        method: 'PATCH',
-      });
+      const res = await authFetch(
+        `${apiUrl}/api/notifications/read-all/${encodeURIComponent(address)}`,
+        {
+          method: 'PATCH',
+        }
+      );
       if (!res.ok) {
         throw new Error('Failed to mark all as read');
       }

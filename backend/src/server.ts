@@ -5,10 +5,11 @@ import { logger } from './shared/utils/logger.js';
 import { startAutoReleaseWorker } from './modules/auto-release/autoRelease.service.js';
 import { startIndexerWorker } from './services/indexer.service.js';
 import { stopIndexerWorker } from './services/indexer.service.js';
-import { attachCollaborationWebSocket } from './services/collaboration.service.js';
+import { attachCollaborationWebSocket, shutdownCollaboration } from './services/collaboration.service.js';
 import { realtimeService } from './services/realtime.service.js';
 import { redisCache } from './config/redis.js';
 import { disconnectPrisma } from './config/prisma.js';
+import { notificationQueue } from './modules/notifications/notificationQueue.service.js';
 
 const server = createServer(app);
 const collaborationWebSocket = attachCollaborationWebSocket(server);
@@ -27,9 +28,13 @@ async function shutdown(signal: string): Promise<void> {
   logger.info(`Received ${signal}; beginning graceful shutdown`);
   if (autoReleaseTimer) clearInterval(autoReleaseTimer);
   stopIndexerWorker();
-  realtimeService.stopHeartbeat();
+  const httpClosed = new Promise<void>((resolve) => server.close(() => resolve()));
+  for (const socket of collaborationWebSocket.clients) socket.terminate();
   collaborationWebSocket.close();
-  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await realtimeService.shutdown();
+  await httpClosed;
+  await shutdownCollaboration();
+  await notificationQueue.drain();
   await redisCache.disconnect();
   await disconnectPrisma();
 }

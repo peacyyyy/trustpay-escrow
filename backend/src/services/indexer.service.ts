@@ -1,5 +1,6 @@
+import { appendIndexedAuditEvent } from './auditLog.service.js';
 import { randomUUID } from 'crypto';
-import { rpc, scValToNative, xdr } from '@stellar/stellar-sdk';
+import { rpc, scValToNative, StrKey, xdr } from '@stellar/stellar-sdk';
 import { supabase } from '../config/supabase.js';
 import { prisma } from '../config/prisma.js';
 import { env } from '../config/env.js';
@@ -110,6 +111,7 @@ async function applyProjectStatus(event: ParsedEvent, status: string): Promise<a
   const project = await findProjectByOnchainId(Number(rawProjectId), event.contractId);
   if (!project) return null;
 
+  await appendIndexedAuditEvent(project.id, event, { status });
   unwrap(await supabase.from('projects').update({ status }).eq('id', project.id));
   await invalidateCache(['cache:/api/projects*']);
   broadcastOnchainEvent(project.id, event, { status });
@@ -320,6 +322,7 @@ export async function syncEventToDatabase(event: ParsedEvent): Promise<boolean> 
       const project = await findProjectByOnchainId(projectIdOnChain, event.contractId);
 
       if (project) {
+        await appendIndexedAuditEvent(project.id, event, { milestoneIndex });
         const updatedMilestones = unwrap(
           await supabase
             .from('milestones')
@@ -399,6 +402,7 @@ export async function syncEventToDatabase(event: ParsedEvent): Promise<boolean> 
       const project = await findProjectByOnchainId(projectIdOnChain, event.contractId);
 
       if (project) {
+        await appendIndexedAuditEvent(project.id, event, { milestoneIndex });
         unwrap(
           await supabase
             .from('milestones')
@@ -434,6 +438,7 @@ export async function syncEventToDatabase(event: ParsedEvent): Promise<boolean> 
       const project = await findProjectByOnchainId(projectIdOnChain, event.contractId);
 
       if (project) {
+        await appendIndexedAuditEvent(project.id, event, { milestoneIndex });
         unwrap(
           await supabase
             .from('milestones')
@@ -467,7 +472,9 @@ export async function syncEventToDatabase(event: ParsedEvent): Promise<boolean> 
         await supabase.from('users').select('id').eq('stellar_address', String(clientAddress)).maybeSingle()
       );
       // The client usually stores the id itself when creating the project; then nothing is left to link
-      if (client && !(await findProjectByOnchainId(projectIdOnChain, event.contractId))) {
+      const tracked = await findProjectByOnchainId(projectIdOnChain, event.contractId);
+      if (tracked) await appendIndexedAuditEvent(tracked.id, event, { projectIdOnChain });
+      if (client && !tracked) {
         const match = await matchCreatedProject(client.id, BigInt(rawTotalAmount ?? 0));
         if (match) {
           // The null check keeps this from overwriting a link written since the lookup
@@ -481,6 +488,7 @@ export async function syncEventToDatabase(event: ParsedEvent): Promise<boolean> 
               .maybeSingle()
           );
           if (linked) {
+            await appendIndexedAuditEvent(match.id, event, { projectIdOnChain });
             await invalidateCache(['cache:/api/projects*']);
             broadcastOnchainEvent(match.id, event, { projectIdOnChain, status: 'in_progress' });
           }
@@ -500,6 +508,7 @@ export async function syncEventToDatabase(event: ParsedEvent): Promise<boolean> 
       );
 
       if (project) {
+        await appendIndexedAuditEvent(project.id, event, { freelancerAddress });
         let freelancerId: string | null = existing?.id ?? null;
         if (!freelancerId) {
           if (!StrKey.isValidEd25519PublicKey(freelancerAddress)) {
@@ -556,6 +565,7 @@ export async function syncEventToDatabase(event: ParsedEvent): Promise<boolean> 
       const amount = BigInt(rawAmount ?? 0);
       const project = await findProjectByOnchainId(Number(rawProjectId), event.contractId);
 
+      if (project) await appendIndexedAuditEvent(project.id, event, { amount: amount.toString() });
       if (project && amount !== 0n) {
         const clientShare = (amount * 70n) / 100n;
         const yieldEarnedClient = fromStroops(toStroops(project.yield_earned_client) + clientShare);
