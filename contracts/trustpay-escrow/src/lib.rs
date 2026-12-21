@@ -15,12 +15,23 @@ mod test;
 #[cfg(test)]
 mod sequential_test;
 
+#[cfg(test)]
+mod invariant_tests;
+
 /// TTL thresholds and bump amounts (in ledgers, ~5s per ledger).
 /// Stellar Mainnet caps a single entry TTL at 3,110,400 ledgers (~180 days).
 pub const INSTANCE_LIFETIME_THRESHOLD: u32 = 17_280; // ~1 day
 pub const INSTANCE_BUMP_AMOUNT: u32 = 518_400; // ~30 days
 pub const PROJECT_LIFETIME_THRESHOLD: u32 = 34_560; // ~2 days
 pub const PROJECT_BUMP_AMOUNT: u32 = 1_555_200; // ~90 days
+pub const BPS_DENOMINATOR: u32 = 10_000;
+pub const MAX_RECIPIENTS: u32 = 10;
+pub const MAX_BATCH_APPROVALS: u32 = 20;
+pub const MAX_ARBITER_FEE_BPS: u32 = 500;
+pub const MAX_MILESTONES_PER_PROJECT: u32 = 50;
+pub const MAX_DELIVERABLE_HASH_LEN: u32 = 256;
+pub const MAX_PROJECT_ARBITERS: u32 = 9;
+pub const MAX_APPROVED_ARBITERS: u32 = 100;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -75,6 +86,7 @@ pub enum EscrowError {
     CancellationCounterpartyUnauthorized = 47,
     NoFundsToRefund = 48,
     AlreadyVoted = 49,
+    ContractPaused = 50,
 }
 
 #[contracttype]
@@ -93,6 +105,13 @@ pub enum MilestoneState {
     Submitted,
     InRevision,
     Approved,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecipientShare {
+    pub address: Address,
+    pub share_bps: u32,
 }
 
 #[contracttype]
@@ -141,7 +160,6 @@ pub struct Project {
     pub deadline: Option<u64>,
     pub use_global_arbiter_pool: bool,
     pub sequential_milestones: bool,
-    pub deadline: Option<u64>,
     pub recipients: Option<Vec<RecipientShare>>,
 }
 
@@ -152,10 +170,19 @@ pub enum DataKey {
     Admin,
     Oracle,
     Treasury,
+    PendingAdmin,
+    Paused,
     ApprovedArbiters,
     DisputeProposal(u64),
     CancellationProposal(u64),
     LockedLiability(Address),
+    ArbiterFeeBps(u64),
+    ClaimablePayout(Address, Address),
+    TotalClaimable(Address),
+    Retainer(u64),
+    ArbiterStakingConfig,
+    ArbiterBond(Address),
+    DisputeVoters(u64),
 }
 
 #[contract]
@@ -178,11 +205,51 @@ impl TrustPayEscrow {
     }
 
     pub fn set_admin(env: Env, new_admin: Address) -> Result<(), EscrowError> {
+        Self::propose_admin(env, new_admin)
+    }
+
+    pub fn propose_admin(env: Env, pending_admin: Address) -> Result<(), EscrowError> {
         let admin = require_admin(&env)?;
         admin.require_auth();
-        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &pending_admin);
         extend_instance_ttl(&env);
         Ok(())
+    }
+
+    pub fn accept_admin(env: Env) -> Result<(), EscrowError> {
+        let pending_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(EscrowError::AdminNotSet)?;
+        pending_admin.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::Admin, &pending_admin);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    pub fn set_paused(env: Env, paused: bool) -> Result<(), EscrowError> {
+        let admin = require_admin(&env)?;
+        admin.require_auth();
+        env.storage().instance().set(&DataKey::Paused, &paused);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
     }
 
     pub fn set_oracle(env: Env, oracle: Address) -> Result<(), EscrowError> {
@@ -219,6 +286,10 @@ impl TrustPayEscrow {
         if arbiters.len() == 0 {
             return Err(EscrowError::ApprovedArbitersEmpty);
         }
+        if arbiters.len() > MAX_APPROVED_ARBITERS {
+            return Err(EscrowError::InvalidArbiterPanel);
+        }
+        validate_distinct_arbiters(&arbiters)?;
         env.storage()
             .instance()
             .set(&DataKey::ApprovedArbiters, &arbiters);
@@ -245,6 +316,9 @@ impl TrustPayEscrow {
             if existing == arbiter {
                 return Ok(());
             }
+        }
+        if list.len() >= MAX_APPROVED_ARBITERS {
+            return Err(EscrowError::InvalidArbiterPanel);
         }
         list.push_back(arbiter);
         env.storage()
@@ -285,9 +359,7 @@ impl TrustPayEscrow {
         if let Some(ref freelancer) = project.freelancer {
             freelancer.require_auth();
         }
-        if arbiters.len() < 2 {
-            return Err(EscrowError::InvalidArbiterPanel);
-        }
+        validate_project_arbiters(&project.client, project.freelancer.as_ref(), &arbiters, 2)?;
         if project.state != ProjectState::Active {
             return Err(EscrowError::ProjectNotActive);
         }
@@ -357,9 +429,7 @@ impl TrustPayEscrow {
         milestone_amounts: Vec<i128>,
         yield_enabled: bool,
     ) -> Result<u64, EscrowError> {
-        if arbiters.len() < 2 {
-            return Err(EscrowError::InvalidArbiterPanel);
-        }
+        validate_project_arbiters(&client, freelancer.as_ref(), &arbiters, 2)?;
         let primary_arbiter = arbiters.get(0).ok_or(EscrowError::InvalidArbiterPanel)?;
         let project_id = Self::create_project(
             env.clone(),
@@ -386,6 +456,13 @@ impl TrustPayEscrow {
         yield_enabled: bool,
     ) -> Result<u64, EscrowError> {
         client.require_auth();
+        ensure_not_paused(&env)?;
+        if milestone_amounts.len() == 0 || milestone_amounts.len() > MAX_MILESTONES_PER_PROJECT {
+            return Err(EscrowError::InvalidTotalAmount);
+        }
+        let mut single_arbiter = Vec::new(&env);
+        single_arbiter.push_back(arbiter.clone());
+        validate_project_arbiters(&client, freelancer.as_ref(), &single_arbiter, 1)?;
 
         let mut total_amount: i128 = 0;
         let mut milestones = Vec::new(&env);
@@ -444,7 +521,6 @@ impl TrustPayEscrow {
             deadline: None,
             use_global_arbiter_pool: false,
             sequential_milestones: false,
-            deadline: None,
             recipients: None,
         };
 
@@ -458,7 +534,9 @@ impl TrustPayEscrow {
             .ok_or(EscrowError::ArithmeticOverflow)?;
 
         save_project(&env, project_id, &project);
-        env.storage().instance().set(&DataKey::ProjectCount, &project_id);
+        env.storage()
+            .instance()
+            .set(&DataKey::ProjectCount, &project_id);
         extend_instance_ttl(&env);
 
         env.events().publish(
@@ -627,9 +705,12 @@ impl TrustPayEscrow {
         token: Address,
         milestone_amounts: Vec<i128>,
         yield_enabled: bool,
-    ) -> u64 {
+    ) -> Result<u64, EscrowError> {
         validate_recipients(&recipients);
-        let lead = recipients.get(0).unwrap().address;
+        let lead = recipients
+            .get(0)
+            .ok_or(EscrowError::InvalidArbiterPanel)?
+            .address;
         let project_id = Self::create_project(
             env.clone(),
             client,
@@ -638,12 +719,12 @@ impl TrustPayEscrow {
             token,
             milestone_amounts,
             yield_enabled,
-        );
+        )?;
         let mut project: Project = env
             .storage()
             .persistent()
             .get(&DataKey::Project(project_id))
-            .unwrap();
+            .ok_or(EscrowError::ProjectNotFound)?;
         project.recipients = Some(recipients.clone());
         env.storage()
             .persistent()
@@ -654,25 +735,32 @@ impl TrustPayEscrow {
             (project_id, recipients),
         );
 
-        project_id
+        Ok(project_id)
     }
 
     /// Configures or updates multi-recipient basis-point payout splits on an active project.
     /// Requires client authorization, plus current lead freelancer co-signature once assigned.
-    pub fn set_project_recipients(env: Env, project_id: u64, recipients: Vec<RecipientShare>) {
+    pub fn set_project_recipients(
+        env: Env,
+        project_id: u64,
+        recipients: Vec<RecipientShare>,
+    ) -> Result<(), EscrowError> {
         validate_recipients(&recipients);
         let mut project: Project = env
             .storage()
             .persistent()
             .get(&DataKey::Project(project_id))
-            .unwrap();
+            .ok_or(EscrowError::ProjectNotFound)?;
         project.client.require_auth();
         if let Some(ref freelancer) = project.freelancer {
             freelancer.require_auth();
         }
-        assert!(project.state == ProjectState::Active, "Project is not active");
-
         let lead = recipients.get(0).unwrap().address;
+        validate_project_arbiters(&project.client, Some(&lead), &project.arbiters, 1)?;
+        if project.state != ProjectState::Active {
+            return Err(EscrowError::ProjectNotActive);
+        }
+
         project.freelancer = Some(lead);
         project.recipients = Some(recipients.clone());
         env.storage()
@@ -683,6 +771,7 @@ impl TrustPayEscrow {
             (symbol_short!("project"), symbol_short!("squad")),
             (project_id, recipients),
         );
+        Ok(())
     }
 
     pub fn get_project_recipients(env: Env, project_id: u64) -> Option<Vec<RecipientShare>> {
@@ -692,128 +781,6 @@ impl TrustPayEscrow {
             .get(&DataKey::Project(project_id))
             .unwrap();
         project.recipients
-    }
-
-    /// Creates a project with an optional on-chain deadline timestamp.
-    pub fn create_project_with_deadline(
-        env: Env,
-        client: Address,
-        freelancer: Option<Address>,
-        arbiter: Address,
-        token: Address,
-        milestone_amounts: Vec<i128>,
-        yield_enabled: bool,
-        deadline: Option<u64>,
-    ) -> u64 {
-        if let Some(d) = deadline {
-            assert!(d > env.ledger().timestamp(), "Deadline must be in the future");
-        }
-        let project_id = Self::create_project(
-            env.clone(),
-            client,
-            freelancer,
-            arbiter,
-            token,
-            milestone_amounts,
-            yield_enabled,
-        );
-        if deadline.is_some() {
-            let mut project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
-            project.deadline = deadline;
-            env.storage().persistent().set(&DataKey::Project(project_id), &project);
-        }
-        project_id
-    }
-
-    /// Sets or extends the on-chain project deadline forward. Only callable by project.client.
-    pub fn extend_deadline(env: Env, project_id: u64, new_deadline: u64) {
-        let mut project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
-        project.client.require_auth();
-        assert!(project.state == ProjectState::Active, "Project is not active");
-        assert!(new_deadline > env.ledger().timestamp(), "Deadline must be in the future");
-
-        if let Some(current_deadline) = project.deadline {
-            assert!(new_deadline > current_deadline, "New deadline must be later than current deadline");
-        }
-
-        project.deadline = Some(new_deadline);
-        env.storage().persistent().set(&DataKey::Project(project_id), &project);
-
-        env.events().publish(
-            (symbol_short!("project"), symbol_short!("deadline")),
-            (project_id, new_deadline),
-        );
-    }
-
-    /// Allows the client to reclaim remaining unsubmitted Pending milestone funds after
-    /// deadline + 7-day grace period, provided no milestone is currently Submitted for review.
-    pub fn claim_expired_pending_funds(env: Env, project_id: u64) {
-        let mut project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
-        project.client.require_auth();
-        assert!(project.state == ProjectState::Active, "Project is not active");
-
-        let deadline = project.deadline.expect("Project deadline not set");
-        let grace_period: u64 = 7 * 24 * 60 * 60; // 7 days in seconds (604,800s)
-        let expiry = deadline.checked_add(grace_period).expect("Timestamp overflow");
-        assert!(
-            env.ledger().timestamp() > expiry,
-            "Deadline grace period has not elapsed"
-        );
-
-        let mut pending_refund: i128 = 0;
-        for m in project.milestones.iter() {
-            assert!(
-                m.state != MilestoneState::Submitted,
-                "Cannot claim while a milestone is submitted for review"
-            );
-            if m.state == MilestoneState::Pending || m.state == MilestoneState::InRevision {
-                pending_refund = pending_refund.checked_add(m.amount).expect("Refund overflow");
-            }
-        }
-
-        assert!(
-            pending_refund > 0 && pending_refund <= project.remaining_amount,
-            "No pending funds to refund"
-        );
-
-        project.remaining_amount = project
-            .remaining_amount
-            .checked_sub(pending_refund)
-            .expect("Remaining balance underflow");
-        project.state = ProjectState::Completed;
-
-        let mut total_out = pending_refund;
-        let mut client_yield_out: i128 = 0;
-        let mut platform_yield_out: i128 = 0;
-        if project.yield_enabled && project.accrued_yield > 0 {
-            let (client_yield, platform_yield) = split_70_30(project.accrued_yield);
-            client_yield_out = client_yield;
-            platform_yield_out = platform_yield;
-            total_out = total_out
-                .checked_add(project.accrued_yield)
-                .expect("Total out overflow");
-            project.accrued_yield = 0;
-        }
-
-        // Checks-Effects-Interactions: persist state & liability updates before external transfers
-        sub_locked_liability(&env, &project.token, total_out);
-        env.storage().persistent().set(&DataKey::Project(project_id), &project);
-
-        push_or_escrow_payout(&env, &project.token, &project.client, pending_refund);
-        if client_yield_out > 0 {
-            push_or_escrow_payout(&env, &project.token, &project.client, client_yield_out);
-        }
-        if platform_yield_out > 0 {
-            let platform_recipient = treasury_recipient(&env);
-            push_or_escrow_payout(&env, &project.token, &platform_recipient, platform_yield_out);
-        }
-
-        assert_token_solvency(&env, &project.token);
-
-        env.events().publish(
-            (symbol_short!("project"), symbol_short!("expired")),
-            (project_id, pending_refund),
-        );
     }
 
     /// Atomic deposit-on-award (Option A): locks funds and binds winning freelancer in one atomic transaction.
@@ -851,6 +818,7 @@ impl TrustPayEscrow {
         if project.freelancer.is_some() {
             return Err(EscrowError::FreelancerAlreadyAssigned);
         }
+        validate_project_arbiters(&project.client, Some(&freelancer), &project.arbiters, 1)?;
 
         project.freelancer = Some(freelancer.clone());
         save_project(&env, project_id, &project);
@@ -893,7 +861,7 @@ impl TrustPayEscrow {
         };
 
         // Checks-Effects-Interactions: persist state & liability updates before external transfers
-        sub_locked_liability(&env, &project.token, total_out);
+        sub_locked_liability(&env, &project.token, total_out)?;
         env.storage().persistent().set(&DataKey::Project(project_id), &project);
 
         let token_client = token::Client::new(&env, &project.token);
@@ -902,24 +870,15 @@ impl TrustPayEscrow {
             &project.client,
             &refund_amount,
         );
-
-        let mut total_out = refund_amount;
-        if project.yield_enabled && project.accrued_yield > 0 {
+        if yield_refund > 0 {
             token_client.transfer(
                 &env.current_contract_address(),
                 &project.client,
-                &project.accrued_yield,
+                &yield_refund,
             );
-            total_out = total_out
-                .checked_add(project.accrued_yield)
-                .ok_or(EscrowError::ArithmeticOverflow)?;
-            project.accrued_yield = 0;
         }
 
-        sub_locked_liability(&env, &project.token, total_out)?;
         assert_token_solvency(&env, &project.token)?;
-
-        save_project(&env, project_id, &project);
 
         env.events().publish(
             (symbol_short!("project"), symbol_short!("cancelled")),
@@ -1200,6 +1159,9 @@ impl TrustPayEscrow {
         if deliverable_hash.len() == 0 {
             return Err(EscrowError::EmptyDeliverableHash);
         }
+        if deliverable_hash.len() > MAX_DELIVERABLE_HASH_LEN {
+            return Err(EscrowError::EmptyDeliverableHash);
+        }
 
         if project.sequential_milestones && milestone_index > 0 {
             let previous = project
@@ -1313,13 +1275,9 @@ impl TrustPayEscrow {
             .freelancer
             .clone()
             .ok_or(EscrowError::FreelancerNotAssigned)?;
-        let token_client = token::Client::new(&env, &project.token);
-        token_client.transfer(
-            &env.current_contract_address(),
-            &freelancer,
-            &milestone.amount,
-        );
         let mut total_out = milestone.amount;
+        let mut client_yield_out = 0;
+        let mut platform_yield_out = 0;
 
         // Check if all completed
         let mut all_completed = true;
@@ -1335,22 +1293,8 @@ impl TrustPayEscrow {
             // Distribute accrued yield if yield is enabled (pull-fallback on regulated asset freeze)
             if project.yield_enabled && project.accrued_yield > 0 {
                 let (client_yield, platform_yield) = split_70_30(project.accrued_yield)?;
-
-                if client_yield > 0 {
-                    token_client.transfer(
-                        &env.current_contract_address(),
-                        &project.client,
-                        &client_yield,
-                    );
-                }
-                if platform_yield > 0 {
-                    let platform_recipient = treasury_recipient(&env)?;
-                    token_client.transfer(
-                        &env.current_contract_address(),
-                        &platform_recipient,
-                        &platform_yield,
-                    );
-                }
+                client_yield_out = client_yield;
+                platform_yield_out = platform_yield;
                 total_out = total_out
                     .checked_add(project.accrued_yield)
                     .ok_or(EscrowError::ArithmeticOverflow)?;
@@ -1369,11 +1313,11 @@ impl TrustPayEscrow {
             push_or_escrow_payout(&env, &project.token, &project.client, client_yield_out);
         }
         if platform_yield_out > 0 {
-            let platform_recipient = treasury_recipient(&env);
+            let platform_recipient = treasury_recipient(&env)?;
             push_or_escrow_payout(&env, &project.token, &platform_recipient, platform_yield_out);
         }
 
-        assert_token_solvency(&env, &project.token);
+        assert_token_solvency(&env, &project.token)?;
 
         env.events().publish(
             (symbol_short!("milestone"), symbol_short!("approved")),
@@ -1419,8 +1363,9 @@ impl TrustPayEscrow {
         let freelancer = project.freelancer.as_ref().expect("Freelancer not assigned yet");
         push_or_escrow_payout(&env, &project.token, freelancer, release_amount);
 
-        sub_locked_liability(&env, &project.token, release_amount);
-        assert_token_solvency(&env, &project.token);
+        sub_locked_liability(&env, &project.token, release_amount)
+            .expect("Locked liability underflow");
+        assert_token_solvency(&env, &project.token).expect("Token insolvency");
 
         env.storage().persistent().set(&DataKey::Project(project_id), &project);
 
@@ -1539,7 +1484,8 @@ impl TrustPayEscrow {
                 project.state = ProjectState::Completed;
 
                 if project.yield_enabled && project.accrued_yield > 0 {
-                    let (client_yield, platform_yield) = split_70_30(project.accrued_yield);
+                    let (client_yield, platform_yield) = split_70_30(project.accrued_yield)
+                        .expect("Yield split overflow");
                     client_yield_out = client_yield;
                     platform_yield_out = platform_yield;
                     total_out = total_out
@@ -1550,7 +1496,8 @@ impl TrustPayEscrow {
             }
 
             // Checks-Effects-Interactions: persist state & liability updates before external transfers
-            sub_locked_liability(&env, &project.token, total_out);
+            sub_locked_liability(&env, &project.token, total_out)
+                .expect("Locked liability underflow");
             env.storage()
                 .persistent()
                 .set(&DataKey::Project(project_id), &project);
@@ -1569,7 +1516,8 @@ impl TrustPayEscrow {
                 );
             }
             if platform_yield_out > 0 {
-                let platform_recipient = treasury_recipient(&env);
+                let platform_recipient = treasury_recipient(&env)
+                    .expect("Treasury is not configured");
                 token_client.transfer(
                     &env.current_contract_address(),
                     &platform_recipient,
@@ -1577,7 +1525,7 @@ impl TrustPayEscrow {
                 );
             }
 
-            assert_token_solvency(&env, &project.token);
+            assert_token_solvency(&env, &project.token).expect("Token insolvency");
 
             // Emit standard ("milestone", "approved") events for every item for indexer parity
             for milestone_index in approved_indices.iter() {
@@ -1639,13 +1587,9 @@ impl TrustPayEscrow {
             .freelancer
             .clone()
             .ok_or(EscrowError::FreelancerNotAssigned)?;
-        let token_client = token::Client::new(&env, &project.token);
-        token_client.transfer(
-            &env.current_contract_address(),
-            &freelancer,
-            &milestone.amount,
-        );
         let mut total_out = milestone.amount;
+        let mut client_yield_out = 0;
+        let mut platform_yield_out = 0;
 
         // Check if all milestones completed and handle final project settlement & yield
         let mut all_completed = true;
@@ -1660,22 +1604,8 @@ impl TrustPayEscrow {
 
             if project.yield_enabled && project.accrued_yield > 0 {
                 let (client_yield, platform_yield) = split_70_30(project.accrued_yield)?;
-
-                if client_yield > 0 {
-                    token_client.transfer(
-                        &env.current_contract_address(),
-                        &project.client,
-                        &client_yield,
-                    );
-                }
-                if platform_yield > 0 {
-                    let platform_recipient = treasury_recipient(&env)?;
-                    token_client.transfer(
-                        &env.current_contract_address(),
-                        &platform_recipient,
-                        &platform_yield,
-                    );
-                }
+                client_yield_out = client_yield;
+                platform_yield_out = platform_yield;
                 total_out = total_out
                     .checked_add(project.accrued_yield)
                     .ok_or(EscrowError::ArithmeticOverflow)?;
@@ -1694,11 +1624,11 @@ impl TrustPayEscrow {
             push_or_escrow_payout(&env, &project.token, &project.client, client_yield_out);
         }
         if platform_yield_out > 0 {
-            let platform_recipient = treasury_recipient(&env);
+            let platform_recipient = treasury_recipient(&env)?;
             push_or_escrow_payout(&env, &project.token, &platform_recipient, platform_yield_out);
         }
 
-        assert_token_solvency(&env, &project.token);
+        assert_token_solvency(&env, &project.token)?;
 
         env.events().publish(
             (symbol_short!("milestone"), symbol_short!("auto_rel")),
@@ -1943,7 +1873,8 @@ impl TrustPayEscrow {
             .expect("Resolution amount overflow");
         assert!(total == project.remaining_amount, "Settlement must equal remaining amount");
 
-        execute_dispute_settlement(&env, project_id, client_amount, freelancer_amount, None, &Vec::new(&env));
+        execute_dispute_settlement(&env, project_id, client_amount, freelancer_amount, None)
+            .expect("Dispute settlement failed");
         staking::on_dispute_resolved_by_arbiters(&env, project_id, &project, &Vec::new(&env));
     }
 
@@ -2048,6 +1979,76 @@ fn require_admin(env: &Env) -> Result<Address, EscrowError> {
         .instance()
         .get(&DataKey::Admin)
         .ok_or(EscrowError::AdminNotSet)
+}
+
+fn ensure_not_paused(env: &Env) -> Result<(), EscrowError> {
+    if env
+        .storage()
+        .instance()
+        .get::<DataKey, bool>(&DataKey::Paused)
+        .unwrap_or(false)
+    {
+        return Err(EscrowError::ContractPaused);
+    }
+    Ok(())
+}
+
+fn validate_distinct_arbiters(arbiters: &Vec<Address>) -> Result<(), EscrowError> {
+    for index in 0..arbiters.len() {
+        let arbiter = arbiters
+            .get(index)
+            .ok_or(EscrowError::InvalidArbiterPanel)?;
+        for other_index in (index + 1)..arbiters.len() {
+            if arbiters.get(other_index).as_ref() == Some(&arbiter) {
+                return Err(EscrowError::ArbitersMustBeDistinct);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_project_arbiters(
+    client: &Address,
+    freelancer: Option<&Address>,
+    arbiters: &Vec<Address>,
+    minimum: u32,
+) -> Result<(), EscrowError> {
+    if arbiters.len() < minimum || arbiters.len() > MAX_PROJECT_ARBITERS {
+        return Err(EscrowError::InvalidArbiterPanel);
+    }
+    validate_distinct_arbiters(arbiters)?;
+    for arbiter in arbiters.iter() {
+        if &arbiter == client || Some(&arbiter) == freelancer {
+            return Err(EscrowError::InvalidArbiterPanel);
+        }
+    }
+    Ok(())
+}
+
+fn validate_recipients(recipients: &Vec<RecipientShare>) {
+    let len = recipients.len();
+    assert!(len > 0, "Recipients list cannot be empty");
+    assert!(len <= MAX_RECIPIENTS, "Exceeds maximum recipient count");
+
+    let mut total_bps: u32 = 0;
+    for index in 0..len {
+        let current = recipients.get(index).unwrap();
+        assert!(current.share_bps > 0, "Recipient share must be positive");
+        for other_index in (index + 1)..len {
+            let other = recipients.get(other_index).unwrap();
+            assert!(
+                current.address != other.address,
+                "Duplicate recipient address"
+            );
+        }
+        total_bps = total_bps
+            .checked_add(current.share_bps)
+            .expect("Basis points sum overflow");
+    }
+    assert!(
+        total_bps == BPS_DENOMINATOR,
+        "Recipient shares must sum to 10000 bps"
+    );
 }
 
 // -------------------------------------------------------------------------
@@ -2281,42 +2282,6 @@ fn execute_dispute_settlement(
     env.storage()
         .persistent()
         .remove(&DataKey::DisputeProposal(project_id));
-
-fn get_locked_liability(env: &Env, token: &Address) -> i128 {
-    env.storage()
-        .persistent()
-        .get(&DataKey::LockedLiability(token.clone()))
-        .unwrap_or(0)
-}
-
-pub(crate) fn add_locked_liability(env: &Env, token: &Address, amount: i128) {
-    assert!(amount >= 0, "Liability addition cannot be negative");
-    let current = get_locked_liability(env, token);
-    let updated = current.checked_add(amount).expect("Locked liability overflow");
-    env.storage()
-        .persistent()
-        .set(&DataKey::LockedLiability(token.clone()), &updated);
-}
-
-pub(crate) fn sub_locked_liability(env: &Env, token: &Address, amount: i128) {
-    assert!(amount >= 0, "Liability subtraction cannot be negative");
-    let current = get_locked_liability(env, token);
-    let updated = current.checked_sub(amount).expect("Locked liability underflow");
-    env.storage()
-        .persistent()
-        .set(&DataKey::LockedLiability(token.clone()), &updated);
-}
-
-pub(crate) fn assert_token_solvency(env: &Env, token: &Address) {
-    let token_client = token::Client::new(env, token);
-    let contract_balance = token_client.balance(&env.current_contract_address());
-    let total_liability = get_locked_liability(env, token)
-        .checked_add(get_total_claimable(env, token))
-        .expect("Total liability overflow");
-    assert!(
-        contract_balance >= total_liability,
-        "Contract token balance below total locked liability"
-    );
     Ok(())
 }
 

@@ -2497,4 +2497,376 @@ fn test_atomic_mutual_cancel_requires_both_parties_and_exact_split() {
     assert_eq!(project.remaining_amount, 0);
 }
 
+#[test]
+fn test_project_capacity_limits_accept_maximum_and_reject_oversized_inputs() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow = TrustPayEscrowClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    escrow.initialize(&admin, &None);
+    let client = Address::generate(&env);
+    let freelancer = Address::generate(&env);
+    let arbiter = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_id = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_id);
+    token_admin_client.mint(&client, &100);
+
+    let mut max_milestones = Vec::new(&env);
+    for _ in 0..MAX_MILESTONES_PER_PROJECT {
+        max_milestones.push_back(1);
+    }
+    let project_id = escrow.create_project(
+        &client,
+        &Some(freelancer),
+        &arbiter,
+        &token_id,
+        &max_milestones,
+        &false,
+    );
+    assert_eq!(
+        escrow.get_project(&project_id).milestones.len(),
+        MAX_MILESTONES_PER_PROJECT
+    );
+
+    let mut max_approved_arbiters = Vec::new(&env);
+    for _ in 0..MAX_APPROVED_ARBITERS {
+        max_approved_arbiters.push_back(Address::generate(&env));
+    }
+    escrow.set_approved_arbiters(&max_approved_arbiters);
+    let mut oversized_approved_arbiters = max_approved_arbiters.clone();
+    oversized_approved_arbiters.push_back(Address::generate(&env));
+    assert_eq!(
+        escrow.try_set_approved_arbiters(&oversized_approved_arbiters),
+        Err(Ok(EscrowError::InvalidArbiterPanel))
+    );
+    assert_eq!(
+        escrow.try_add_approved_arbiter(&Address::generate(&env)),
+        Err(Ok(EscrowError::InvalidArbiterPanel))
+    );
+
+    let mut oversized_milestones = Vec::new(&env);
+    for _ in 0..=MAX_MILESTONES_PER_PROJECT {
+        oversized_milestones.push_back(1);
+    }
+    let too_many = escrow.try_create_project(
+        &client,
+        &None,
+        &arbiter,
+        &token_id,
+        &oversized_milestones,
+        &false,
+    );
+    assert_eq!(too_many, Err(Ok(EscrowError::InvalidTotalAmount)));
+    let empty_milestones = Vec::new(&env);
+    assert_eq!(
+        escrow.try_create_project(
+            &client,
+            &None,
+            &arbiter,
+            &token_id,
+            &empty_milestones,
+            &false,
+        ),
+        Err(Ok(EscrowError::InvalidTotalAmount))
+    );
+
+    let max_hash = String::from_bytes(&env, &[b'h'; MAX_DELIVERABLE_HASH_LEN as usize]);
+    escrow.submit_milestone(&project_id, &0, &max_hash);
+    let oversized_hash = String::from_bytes(&env, &[b'h'; MAX_DELIVERABLE_HASH_LEN as usize + 1]);
+    let too_long = escrow.try_submit_milestone(&project_id, &1, &oversized_hash);
+    assert_eq!(too_long, Err(Ok(EscrowError::EmptyDeliverableHash)));
+}
+
+#[test]
+fn test_project_arbiters_reject_duplicates_conflicts_and_excess_capacity() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow = TrustPayEscrowClient::new(&env, &contract_id);
+    let client = Address::generate(&env);
+    let freelancer = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_id = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_id);
+    token_admin_client.mint(&client, &2000);
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    let mut max_arbiters = Vec::new(&env);
+    for _ in 0..MAX_PROJECT_ARBITERS {
+        max_arbiters.push_back(Address::generate(&env));
+    }
+    let project_id = escrow.create_project_multisig(
+        &client,
+        &Some(freelancer.clone()),
+        &max_arbiters,
+        &token_id,
+        &amounts,
+        &false,
+    );
+    assert_eq!(
+        escrow.get_project(&project_id).arbiters.len(),
+        MAX_PROJECT_ARBITERS
+    );
+
+    let mut oversized_arbiters = max_arbiters.clone();
+    oversized_arbiters.push_back(Address::generate(&env));
+    assert_eq!(
+        escrow.try_create_project_multisig(
+            &client,
+            &Some(freelancer.clone()),
+            &oversized_arbiters,
+            &token_id,
+            &amounts,
+            &false,
+        ),
+        Err(Ok(EscrowError::InvalidArbiterPanel))
+    );
+
+    let duplicate = Address::generate(&env);
+    let mut duplicate_arbiters = Vec::new(&env);
+    duplicate_arbiters.push_back(duplicate.clone());
+    duplicate_arbiters.push_back(duplicate);
+    assert_eq!(
+        escrow.try_create_project_multisig(
+            &client,
+            &Some(freelancer.clone()),
+            &duplicate_arbiters,
+            &token_id,
+            &amounts,
+            &false,
+        ),
+        Err(Ok(EscrowError::ArbitersMustBeDistinct))
+    );
+
+    let mut duplicate_panel = Vec::new(&env);
+    duplicate_panel.push_back(max_arbiters.get(0).unwrap());
+    duplicate_panel.push_back(max_arbiters.get(0).unwrap());
+    assert_eq!(
+        escrow.try_set_project_arbiters(&project_id, &duplicate_panel),
+        Err(Ok(EscrowError::ArbitersMustBeDistinct))
+    );
+    let mut overlapping_recipients = Vec::new(&env);
+    overlapping_recipients.push_back(RecipientShare {
+        address: max_arbiters.get(0).unwrap(),
+        share_bps: 10_000,
+    });
+    assert_eq!(
+        escrow.try_set_project_recipients(&project_id, &overlapping_recipients),
+        Err(Ok(EscrowError::InvalidArbiterPanel))
+    );
+
+    let mut client_panel = Vec::new(&env);
+    client_panel.push_back(client.clone());
+    client_panel.push_back(Address::generate(&env));
+    assert_eq!(
+        escrow.try_set_project_arbiters(&project_id, &client_panel),
+        Err(Ok(EscrowError::InvalidArbiterPanel))
+    );
+    let mut freelancer_panel = Vec::new(&env);
+    freelancer_panel.push_back(freelancer.clone());
+    freelancer_panel.push_back(Address::generate(&env));
+    assert_eq!(
+        escrow.try_set_project_arbiters(&project_id, &freelancer_panel),
+        Err(Ok(EscrowError::InvalidArbiterPanel))
+    );
+
+    let mut client_conflict_panel = Vec::new(&env);
+    client_conflict_panel.push_back(client.clone());
+    client_conflict_panel.push_back(Address::generate(&env));
+    assert_eq!(
+        escrow.try_create_project_multisig(
+            &client,
+            &None,
+            &client_conflict_panel,
+            &token_id,
+            &amounts,
+            &false,
+        ),
+        Err(Ok(EscrowError::InvalidArbiterPanel))
+    );
+    let mut freelancer_conflict_panel = Vec::new(&env);
+    freelancer_conflict_panel.push_back(freelancer.clone());
+    freelancer_conflict_panel.push_back(Address::generate(&env));
+    assert_eq!(
+        escrow.try_create_project_multisig(
+            &client,
+            &Some(freelancer.clone()),
+            &freelancer_conflict_panel,
+            &token_id,
+            &amounts,
+            &false,
+        ),
+        Err(Ok(EscrowError::InvalidArbiterPanel))
+    );
+
+    let client_conflict =
+        escrow.try_create_project(&client, &None, &client, &token_id, &amounts, &false);
+    assert_eq!(client_conflict, Err(Ok(EscrowError::InvalidArbiterPanel)));
+
+    let freelancer_conflict = escrow.try_create_project(
+        &client,
+        &Some(freelancer.clone()),
+        &freelancer,
+        &token_id,
+        &amounts,
+        &false,
+    );
+    assert_eq!(
+        freelancer_conflict,
+        Err(Ok(EscrowError::InvalidArbiterPanel))
+    );
+
+    let unassigned_id = escrow.create_project(
+        &client,
+        &None,
+        &max_arbiters.get(0).unwrap(),
+        &token_id,
+        &amounts,
+        &false,
+    );
+    assert_eq!(
+        escrow.try_assign_freelancer(&unassigned_id, &max_arbiters.get(0).unwrap()),
+        Err(Ok(EscrowError::InvalidArbiterPanel))
+    );
+}
+
+#[test]
+fn test_two_step_admin_transfer_and_pause_only_blocks_new_escrows() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow = TrustPayEscrowClient::new(&env, &contract_id);
+    let old_admin = Address::generate(&env);
+    let new_admin = Address::generate(&env);
+    escrow.initialize(&old_admin, &None);
+
+    escrow.propose_admin(&new_admin);
+    assert_eq!(escrow.get_admin(), Some(old_admin));
+    assert_eq!(escrow.get_pending_admin(), Some(new_admin.clone()));
+    escrow.accept_admin();
+    assert_eq!(escrow.get_admin(), Some(new_admin.clone()));
+    assert_eq!(escrow.get_pending_admin(), None);
+    let legacy_set_admin_target = Address::generate(&env);
+    escrow.set_admin(&legacy_set_admin_target);
+    assert_eq!(escrow.get_admin(), Some(new_admin));
+    assert_eq!(
+        escrow.get_pending_admin(),
+        Some(legacy_set_admin_target.clone())
+    );
+    escrow.accept_admin();
+    assert_eq!(escrow.get_admin(), Some(legacy_set_admin_target));
+
+    let client = Address::generate(&env);
+    let freelancer = Address::generate(&env);
+    let arbiter = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_id = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_id);
+    let token_client = token::Client::new(&env, &token_id);
+    token_admin_client.mint(&client, &400);
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(100);
+
+    let approve_id = escrow.create_project(
+        &client,
+        &Some(freelancer.clone()),
+        &arbiter,
+        &token_id,
+        &amounts,
+        &false,
+    );
+    let auto_release_id = escrow.create_project(
+        &client,
+        &Some(freelancer.clone()),
+        &arbiter,
+        &token_id,
+        &amounts,
+        &false,
+    );
+    let cancel_id = escrow.create_project(&client, &None, &arbiter, &token_id, &amounts, &false);
+    let dispute_id = escrow.create_project(
+        &client,
+        &Some(freelancer.clone()),
+        &arbiter,
+        &token_id,
+        &amounts,
+        &false,
+    );
+
+    let hash = String::from_str(&env, "deliverable");
+    escrow.submit_milestone(&approve_id, &0, &hash);
+    escrow.submit_milestone(&auto_release_id, &0, &hash);
+    escrow.raise_dispute(&client, &dispute_id);
+
+    escrow.set_paused(&true);
+    assert!(escrow.is_paused());
+
+    assert_eq!(
+        escrow.try_create_project(
+            &client,
+            &Some(freelancer.clone()),
+            &arbiter,
+            &token_id,
+            &amounts,
+            &false,
+        ),
+        Err(Ok(EscrowError::ContractPaused))
+    );
+    let mut arbiters = Vec::new(&env);
+    arbiters.push_back(arbiter.clone());
+    arbiters.push_back(Address::generate(&env));
+    assert_eq!(
+        escrow.try_create_project_multisig(
+            &client,
+            &Some(freelancer.clone()),
+            &arbiters,
+            &token_id,
+            &amounts,
+            &false,
+        ),
+        Err(Ok(EscrowError::ContractPaused))
+    );
+    assert_eq!(
+        escrow.try_lock_escrow(&client, &freelancer, &arbiter, &token_id, &amounts, &false,),
+        Err(Ok(EscrowError::ContractPaused))
+    );
+
+    escrow.approve_milestone(&approve_id, &0, &None);
+    env.ledger().set_timestamp(7 * 24 * 60 * 60 + 1);
+    escrow.auto_release_milestone(&auto_release_id, &0, &None);
+    escrow.cancel_unassigned_project(&cancel_id);
+    escrow.resolve_dispute(&dispute_id, &100, &0, &None);
+
+    assert_eq!(
+        escrow.get_project(&approve_id).state,
+        ProjectState::Completed
+    );
+    assert_eq!(
+        escrow.get_project(&auto_release_id).state,
+        ProjectState::Completed
+    );
+    assert_eq!(
+        escrow.get_project(&cancel_id).state,
+        ProjectState::Completed
+    );
+    assert_eq!(
+        escrow.get_project(&dispute_id).state,
+        ProjectState::Completed
+    );
+    assert_eq!(token_client.balance(&freelancer), 200);
+    assert_eq!(token_client.balance(&contract_id), 0);
+}
+
 

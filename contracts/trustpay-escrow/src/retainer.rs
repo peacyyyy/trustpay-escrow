@@ -70,8 +70,8 @@ pub(crate) fn create_retainer(
 
     let token_client = token::Client::new(env, &token);
     token_client.transfer(&client, &env.current_contract_address(), &total_amount);
-    add_locked_liability(env, &token, total_amount);
-    assert_token_solvency(env, &token);
+    add_locked_liability(env, &token, total_amount).expect("Locked liability overflow");
+    assert_token_solvency(env, &token).expect("Token insolvency");
 
     let mut arbiters = Vec::new(env);
     arbiters.push_back(arbiter.clone());
@@ -134,8 +134,8 @@ pub(crate) fn fund_retainer_epochs(env: &Env, project_id: u64, additional_epochs
         .expect("Top-up overflow");
     let token_client = token::Client::new(env, &project.token);
     token_client.transfer(&project.client, &env.current_contract_address(), &extra);
-    add_locked_liability(env, &project.token, extra);
-    assert_token_solvency(env, &project.token);
+    add_locked_liability(env, &project.token, extra).expect("Locked liability overflow");
+    assert_token_solvency(env, &project.token).expect("Token insolvency");
 
     project.total_amount = project.total_amount.checked_add(extra).expect("Total overflow");
     project.remaining_amount = project
@@ -189,11 +189,11 @@ pub(crate) fn claim_retainer_epoch(env: &Env, project_id: u64) -> i128 {
         .checked_sub(payout)
         .expect("Underflow");
     save(env, project_id, &project, &schedule);
-    sub_locked_liability(env, &project.token, payout);
+    sub_locked_liability(env, &project.token, payout).expect("Locked liability underflow");
 
     let token_client = token::Client::new(env, &project.token);
     token_client.transfer(&env.current_contract_address(), &freelancer, &payout);
-    assert_token_solvency(env, &project.token);
+    assert_token_solvency(env, &project.token).expect("Token insolvency");
 
     env.events().publish(
         (symbol_short!("retainer"), symbol_short!("claimed")),
@@ -241,7 +241,7 @@ pub(crate) fn terminate_retainer(env: &Env, project_id: u64) -> (i128, i128) {
     project.state = ProjectState::Completed;
     schedule.claimed_epochs = schedule.funded_epochs;
     save(env, project_id, &project, &schedule);
-    sub_locked_liability(env, &project.token, settled);
+    sub_locked_liability(env, &project.token, settled).expect("Locked liability underflow");
 
     let token_client = token::Client::new(env, &project.token);
     if to_freelancer > 0 {
@@ -250,7 +250,7 @@ pub(crate) fn terminate_retainer(env: &Env, project_id: u64) -> (i128, i128) {
     if to_client > 0 {
         token_client.transfer(&env.current_contract_address(), &project.client, &to_client);
     }
-    assert_token_solvency(env, &project.token);
+    assert_token_solvency(env, &project.token).expect("Token insolvency");
 
     env.events().publish(
         (symbol_short!("retainer"), symbol_short!("ended")),
