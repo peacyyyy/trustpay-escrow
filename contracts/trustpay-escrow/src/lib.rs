@@ -31,6 +31,22 @@ pub const MAX_BATCH_APPROVALS: u32 = 20;
 pub const MAX_ARBITER_FEE_BPS: u32 = 500;
 pub const MAX_RECIPIENTS: u32 = 10;
 pub const BPS_DENOMINATOR: u32 = 10_000;
+/// Maximum number of deliverable hashes kept per milestone.
+pub const MAX_SUBMISSION_HISTORY: u32 = 5;
+/// Maximum number of dispute evidence hashes kept per party per project.
+pub const MAX_DISPUTE_EVIDENCE: u32 = 5;
+/// Time a freelancer has to accept or start an assignment before the client can reclaim it.
+pub const FREELANCER_ACCEPTANCE_WINDOW_SECS: u64 = 72 * 60 * 60;
+/// Public timelock required before a contract WASM upgrade can execute.
+pub const UPGRADE_TIMELOCK_SECS: u64 = 48 * 60 * 60;
+/// Default and safety bounds for the per-project review auto-release window.
+pub const DEFAULT_REVIEW_PERIOD_SECS: u64 = 7 * 24 * 60 * 60;
+pub const MIN_REVIEW_PERIOD_SECS: u64 = 24 * 60 * 60;
+pub const MAX_REVIEW_PERIOD_SECS: u64 = 30 * 24 * 60 * 60;
+/// Default and safety bounds for the per-project dispute timeout window.
+pub const DEFAULT_DISPUTE_TIMEOUT_SECS: u64 = 14 * 24 * 60 * 60;
+pub const MIN_DISPUTE_TIMEOUT_SECS: u64 = 7 * 24 * 60 * 60;
+pub const MAX_DISPUTE_TIMEOUT_SECS: u64 = 45 * 24 * 60 * 60;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -122,6 +138,8 @@ pub struct Milestone {
     pub submitted_at: u64,
     pub deliverable_hash: Option<String>,
     pub revisions_remaining: u32,
+    /// Bounded history of all deliverable hashes submitted for this milestone.
+    pub submission_history: Vec<String>,
 }
 
 #[contracttype]
@@ -590,7 +608,26 @@ impl TrustPayEscrow {
         yield_enabled: bool,
     ) -> Result<u64, EscrowError> {
         client.require_auth();
+        Self::create_project_internal(
+            &env,
+            client,
+            freelancer,
+            arbiter,
+            token,
+            milestone_amounts,
+            yield_enabled,
+        )
+    }
 
+    fn create_project_internal(
+        env: &Env,
+        client: Address,
+        freelancer: Option<Address>,
+        arbiter: Address,
+        token: Address,
+        milestone_amounts: Vec<i128>,
+        yield_enabled: bool,
+    ) -> Result<u64, EscrowError> {
         let mut total_amount: i128 = 0;
         let mut milestones = Vec::new(&env);
 
@@ -607,6 +644,7 @@ impl TrustPayEscrow {
                 submitted_at: 0,
                 deliverable_hash: None,
                 revisions_remaining: 2,
+                submission_history: Vec::new(&env),
             });
         }
 
@@ -643,6 +681,11 @@ impl TrustPayEscrow {
 
         let mut arbiters = Vec::new(&env);
         arbiters.push_back(arbiter.clone());
+        let assigned_at = if freelancer.is_some() {
+            env.ledger().timestamp()
+        } else {
+            0
+        };
 
         let project = Project {
             client: client.clone(),
@@ -963,12 +1006,22 @@ impl TrustPayEscrow {
         Self::create_project(
             env,
             client,
-            Some(freelancer),
+            Some(freelancer.clone()),
             arbiter,
             token,
             milestone_amounts,
             yield_enabled,
-        )
+        );
+        let mut project: Project = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Project(project_id))
+            .unwrap();
+        project.freelancer_accepted = true;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Project(project_id), &project);
+        project_id
     }
 
     /// Assigns the winning freelancer to an upfront-funded unassigned project (Option B).
@@ -994,6 +1047,110 @@ impl TrustPayEscrow {
             (project_id, freelancer),
         );
         Ok(())
+    }
+
+    /// Freelancer explicitly accepts an assignment.
+    pub fn accept_assignment(env: Env, project_id: u64) {
+        let mut project: Project = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Project(project_id))
+            .unwrap();
+        let freelancer = project
+            .freelancer
+            .clone()
+            .expect("Freelancer not assigned yet");
+        freelancer.require_auth();
+        assert!(project.state == ProjectState::Active, "Project is not active");
+        project.freelancer_accepted = true;
+        if project.assigned_at == 0 {
+            project.assigned_at = env.ledger().timestamp();
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::Project(project_id), &project);
+        env.events().publish(
+            (symbol_short!("project"), symbol_short!("accepted")),
+            (project_id, freelancer),
+        );
+    }
+
+    /// Alias for `accept_assignment`.
+    pub fn accept_project(env: Env, project_id: u64) {
+        Self::accept_assignment(env, project_id);
+    }
+
+    /// Freelancer declines an unaccepted assignment, clearing it for reassignment or cancellation.
+    pub fn decline_assignment(env: Env, project_id: u64) {
+        let mut project: Project = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Project(project_id))
+            .unwrap();
+        let freelancer = project
+            .freelancer
+            .clone()
+            .expect("Freelancer not assigned yet");
+        freelancer.require_auth();
+        assert!(project.state == ProjectState::Active, "Project is not active");
+        assert!(
+            !project.freelancer_accepted,
+            "Accepted assignment cannot be declined"
+        );
+        project.freelancer = None;
+        project.freelancer_accepted = false;
+        project.assigned_at = 0;
+        project.recipients = None;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Project(project_id), &project);
+        env.events().publish(
+            (symbol_short!("project"), symbol_short!("declined")),
+            (project_id, freelancer),
+        );
+    }
+
+    /// Alias for `decline_assignment`.
+    pub fn decline_project(env: Env, project_id: u64) {
+        Self::decline_assignment(env, project_id);
+    }
+
+    /// Client unassigns a freelancer who did not accept or submit within the acceptance window.
+    pub fn unassign_freelancer(env: Env, project_id: u64) {
+        let mut project: Project = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Project(project_id))
+            .unwrap();
+        project.client.require_auth();
+        assert!(project.state == ProjectState::Active, "Project is not active");
+        let freelancer = project
+            .freelancer
+            .clone()
+            .expect("Freelancer not assigned yet");
+        assert!(
+            !project.freelancer_accepted,
+            "Cannot unassign an accepted freelancer"
+        );
+        let expires_at = project
+            .assigned_at
+            .checked_add(FREELANCER_ACCEPTANCE_WINDOW_SECS)
+            .expect("Timestamp overflow");
+        assert!(
+            env.ledger().timestamp() >= expires_at,
+            "Freelancer acceptance window has not elapsed"
+        );
+        project.freelancer = None;
+        project.freelancer_accepted = false;
+        project.assigned_at = 0;
+        project.recipients = None;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Project(project_id), &project);
+        env.events().publish(
+            (symbol_short!("project"), symbol_short!("unassign")),
+            (project_id, freelancer),
+        );
     }
 
     /// Cancels an unassigned project and refunds 100% of deposited escrow funds to the client.
@@ -1407,7 +1564,12 @@ impl TrustPayEscrow {
 
         milestone.state = MilestoneState::Submitted;
         milestone.submitted_at = env.ledger().timestamp();
-        milestone.deliverable_hash = Some(deliverable_hash);
+        milestone.deliverable_hash = Some(deliverable_hash.clone());
+        // Bounded history: keep the most recent MAX_SUBMISSION_HISTORY hashes.
+        if milestone.submission_history.len() >= MAX_SUBMISSION_HISTORY {
+            milestone.submission_history.pop_front();
+        }
+        milestone.submission_history.push_back(deliverable_hash);
         project.milestones.set(milestone_index, milestone);
 
         save_project(&env, project_id, &project);
@@ -1643,7 +1805,11 @@ impl TrustPayEscrow {
         }
 
         let now = env.ledger().timestamp();
-        let auto_release_delay: u64 = 7 * 24 * 60 * 60; // 7 days in seconds (604,800s)
+        let auto_release_delay: u64 = if project.review_period_secs == 0 {
+            DEFAULT_REVIEW_PERIOD_SECS
+        } else {
+            project.review_period_secs
+        };
         let release_at = milestone
             .submitted_at
             .checked_add(auto_release_delay)
@@ -2129,7 +2295,11 @@ impl TrustPayEscrow {
         }
 
         let now = env.ledger().timestamp();
-        let timeout_delay: u64 = 14 * 24 * 60 * 60; // 14 days in seconds (1,209,600s)
+        let timeout_delay: u64 = if project.dispute_timeout_secs == 0 {
+            DEFAULT_DISPUTE_TIMEOUT_SECS
+        } else {
+            project.dispute_timeout_secs
+        };
         let timeout_at = project
             .dispute_raised_at
             .checked_add(timeout_delay)
