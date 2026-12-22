@@ -35,7 +35,7 @@ pub(crate) fn configure_arbiter_staking(
 ) {
     let admin: Address = env
         .storage()
-        .persistent()
+        .instance()
         .get(&DataKey::Admin)
         .expect("Admin not set");
     admin.require_auth();
@@ -104,8 +104,8 @@ pub(crate) fn stake_arbiter(env: &Env, arbiter: Address, amount: i128) {
     );
 
     transfer_in_and_verify_delta(env, &config.stake_token, &arbiter, amount);
-    add_locked_liability(env, &config.stake_token, amount);
-    assert_token_solvency(env, &config.stake_token);
+    add_locked_liability(env, &config.stake_token, amount).expect("liability overflow");
+    assert_token_solvency(env, &config.stake_token).expect("solvency check");
 
     bond.staked_amount = new_staked;
     env.storage()
@@ -184,8 +184,8 @@ pub(crate) fn finalize_unstake(env: &Env, arbiter: Address) -> i128 {
 
     let token_client = token::Client::new(env, &config.stake_token);
     token_client.transfer(&env.current_contract_address(), &arbiter, &withdraw_amount);
-    sub_locked_liability(env, &config.stake_token, withdraw_amount);
-    assert_token_solvency(env, &config.stake_token);
+    sub_locked_liability(env, &config.stake_token, withdraw_amount).expect("liability underflow");
+    assert_token_solvency(env, &config.stake_token).expect("solvency check");
 
     env.events().publish(
         (symbol_short!("arbiter"), symbol_short!("withdrawn")),
@@ -328,15 +328,15 @@ pub(crate) fn on_dispute_timeout_slash(env: &Env, project_id: u64, project: &Pro
                                 .checked_add(slash_amount)
                                 .expect("Slashed total overflow");
 
-                            let treasury = treasury_recipient(env);
+                            let treasury = treasury_recipient(env).expect("treasury not configured");
                             let token_client = token::Client::new(env, &config.stake_token);
                             token_client.transfer(
                                 &env.current_contract_address(),
                                 &treasury,
                                 &slash_amount,
                             );
-                            sub_locked_liability(env, &config.stake_token, slash_amount);
-                            assert_token_solvency(env, &config.stake_token);
+                            sub_locked_liability(env, &config.stake_token, slash_amount).expect("liability underflow");
+                            assert_token_solvency(env, &config.stake_token).expect("solvency check");
 
                             if bond.staked_amount < config.min_arbiter_stake {
                                 remove_from_approved_arbiters(env, &arbiter);
