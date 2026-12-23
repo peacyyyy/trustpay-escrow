@@ -36,7 +36,7 @@ pub(crate) fn configure_arbiter_staking(
 ) {
     let admin: Address = env
         .storage()
-        .persistent()
+        .instance()
         .get(&DataKey::Admin)
         .expect("Admin not set");
     admin.require_auth();

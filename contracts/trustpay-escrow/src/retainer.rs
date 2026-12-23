@@ -90,11 +90,13 @@ pub(crate) fn create_retainer(
         principal_blend: 0,
         accrued_yield: 0,
         arbiters,
+        arbiter_threshold: 1,
         dispute_raised_at: 0,
         use_global_arbiter_pool: false,
         sequential_milestones: false,
         deadline: None,
         recipients: None,
+        blend_invested: false,
     };
     let schedule = RetainerSchedule {
         rate_per_epoch,
@@ -106,12 +108,12 @@ pub(crate) fn create_retainer(
 
     let count: u64 = env
         .storage()
-        .persistent()
+        .instance()
         .get(&DataKey::ProjectCount)
         .unwrap_or(0);
     let project_id = count.checked_add(1).expect("Project ID overflow");
     env.storage()
-        .persistent()
+        .instance()
         .set(&DataKey::ProjectCount, &project_id);
     save(env, project_id, &project, &schedule);
 
